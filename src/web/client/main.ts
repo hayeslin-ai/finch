@@ -1486,8 +1486,13 @@ function openConfig(): void {
   makeTab('模型', () => {
     const panel = el('div', { className: 'panel' });
     panel.append(el('h3', { text: '模型配置（models.json）' }));
-    if (config.providers.length === 0) {
-      panel.append(el('div', { className: 'muted small', text: 'models.json 中尚无 provider。填写下方表单新增。' }));
+    const hasExisting = config.providers.length > 0;
+    if (!hasExisting) {
+      panel.append(el('div', { className: 'muted small', text: 'models.json 为空：可新建第一个 provider 与模型。' }));
+    } else {
+      panel.append(
+        el('div', { className: 'muted small', text: 'models.json 中已存在模型配置：只能修改已有 provider/模型，不能新建。' }),
+      );
     }
     for (const provider of config.providers) {
       const cred =
@@ -1517,17 +1522,19 @@ function openConfig(): void {
         ),
       );
     }
-    panel.append(el('h4', { text: '新增 / 编辑提供商' }));
+    panel.append(el('h4', { text: hasExisting ? '修改已有提供商 / 模型' : '新建提供商 / 模型' }));
 
     const form = el('div', { className: 'config-form' });
-    const fields: Record<string, HTMLInputElement> = {};
-    let modelSelect: HTMLSelectElement | undefined;
+    const fields: Record<string, HTMLInputElement | HTMLSelectElement> = {};
 
     // 1) 提供商
-    const providerSelect = el('select', {}) as HTMLSelectElement;
-    providerSelect.append(el('option', { value: '', text: '新建 provider' }));
-    for (const provider of config.providers) {
-      providerSelect.append(el('option', { value: provider.providerId, text: provider.providerId }));
+    const providerSelect = el('select', { 'aria-label': '提供商' }) as HTMLSelectElement;
+    if (hasExisting) {
+      for (const provider of config.providers) {
+        providerSelect.append(el('option', { value: provider.providerId, text: provider.providerId }));
+      }
+    } else {
+      providerSelect.append(el('option', { value: '', text: '新建 provider' }));
     }
     const providerInput = el('input', {
       type: 'text',
@@ -1536,20 +1543,28 @@ function openConfig(): void {
     }) as HTMLInputElement;
     fields['providerId'] = providerInput;
     form.append(
-      el('label', { className: 'field' }, el('span', { text: '提供商（选择已有 provider 编辑，或填写新名称）' }), providerSelect),
-      el('label', { className: 'field' }, el('span', { text: '提供商' }), providerInput),
+      el('label', { className: 'field' }, el('span', { text: '提供商' }), providerSelect),
+      el('label', { className: 'field' }, el('span', { text: '提供商名称' }), providerInput),
     );
 
-    // 2) API 协议 + baseUrl（同一行）
-    const apiInput = el('input', { type: 'text', placeholder: 'openai-responses', 'aria-label': 'API 协议' }) as HTMLInputElement;
+    // 2) API 协议（下拉，三种最常见协议）+ baseUrl（同一行）
+    const API_OPTIONS: ReadonlyArray<readonly [string, string]> = [
+      ['openai-responses', 'openai-responses（OpenAI Responses）'],
+      ['openai-completions', 'openai-completions（OpenAI Completions）'],
+      ['anthropic-messages', 'anthropic-messages（Anthropic Messages）'],
+    ];
+    const apiSelect = el('select', { 'aria-label': 'API 协议' }) as HTMLSelectElement;
+    for (const [value, label] of API_OPTIONS) {
+      apiSelect.append(el('option', { value, text: label }));
+    }
     const baseUrlInput = el('input', { type: 'text', placeholder: 'https://…/v1', 'aria-label': 'baseUrl' }) as HTMLInputElement;
-    fields['api'] = apiInput;
+    fields['api'] = apiSelect;
     fields['baseUrl'] = baseUrlInput;
     form.append(
       el(
         'div',
         { className: 'field-row' },
-        el('label', { className: 'field grow-1' }, el('span', { text: 'API 协议' }), apiInput),
+        el('label', { className: 'field grow-1' }, el('span', { text: 'API 协议' }), apiSelect),
         el('label', { className: 'field grow-2' }, el('span', { text: 'baseUrl' }), baseUrlInput),
       ),
     );
@@ -1573,15 +1588,14 @@ function openConfig(): void {
     fields['credentialValue'] = credentialValueInput;
     form.append(el('label', { className: 'field' }, el('span', { text: '密钥' }), credentialValueInput));
 
-    // 5) 模型 ID + 获取模型按钮
+    // 5) 模型 ID + 获取模型按钮 + 模型下拉框
     const modelIdInput = el('input', {
       type: 'text',
       placeholder: 'group/model',
       'aria-label': '模型 ID',
-      list: 'model-id-candidates',
     }) as HTMLInputElement;
-    const datalist = el('datalist', { id: 'model-id-candidates' });
     fields['modelId'] = modelIdInput;
+    const modelSelect = el('select', { 'aria-label': '选择模型' }) as HTMLSelectElement;
     const statusLine = el('div', { className: 'muted small', text: '' });
     const fetchButton = el('button', {
       className: 'btn',
@@ -1596,9 +1610,9 @@ function openConfig(): void {
         { className: 'field' },
         el('span', { text: '模型 ID' }),
         el('div', { className: 'field-row' }, el('div', { className: 'grow-2' }, modelIdInput), fetchButton),
-        datalist,
-        statusLine,
       ),
+      el('label', { className: 'field' }, el('span', { text: '模型（下拉选择，选中后回填模型 ID）' }), modelSelect),
+      statusLine,
     );
 
     // 6) 上下文窗口 / 7) 单次输出上限
@@ -1632,6 +1646,18 @@ function openConfig(): void {
       ),
     );
 
+    /** 写入 API 下拉：已有 provider 的非标准协议追加为额外选项，避免编辑时被覆盖。 */
+    const setApiSelect = (value: string): void => {
+      const extra = Array.from(apiSelect.options).find(
+        (option) => option.value !== '' && !API_OPTIONS.some(([known]) => known === option.value),
+      );
+      if (extra !== undefined) extra.remove();
+      if (value !== '' && !Array.from(apiSelect.options).some((option) => option.value === value)) {
+        apiSelect.append(el('option', { value, text: `${value}（当前配置）` }));
+      }
+      apiSelect.value = value !== '' ? value : API_OPTIONS[0]![0];
+    };
+
     const fillFromModel = (providerId: string, modelId: string): void => {
       const provider = config.providers.find((item) => item.providerId === providerId);
       const model = provider?.models.find((item) => item.id === modelId);
@@ -1641,37 +1667,101 @@ function openConfig(): void {
       contextWindowInput.value = model.contextWindow === undefined ? '' : String(model.contextWindow);
       maxTokensInput.value = model.maxTokens === undefined ? '' : String(model.maxTokens);
     };
+
+    const replaceModelOptions = (ids: readonly string[], selected?: string): void => {
+      clear(modelSelect);
+      for (const id of ids) {
+        modelSelect.append(el('option', { value: id, text: id }));
+      }
+      modelSelect.disabled = ids.length === 0;
+      if (selected !== undefined && ids.includes(selected)) {
+        modelSelect.value = selected;
+      }
+    };
+
+    /**
+     * 模型下拉选项：已存在模型时只允许选择 models.json 中已有的模型（可修改）；
+     * 上游返回的其它模型灰显并标注“不可新建”，防止绕过“只允许修改”的约束。
+     */
+    const replaceModelOptionsForExisting = (
+      providerId: string,
+      existingIds: readonly string[],
+      fetched: readonly string[],
+      selected?: string,
+    ): void => {
+      const existing = new Set(existingIds);
+      const seen = new Set<string>();
+      clear(modelSelect);
+      for (const id of fetched) {
+        if (seen.has(id)) continue;
+        seen.add(id);
+        if (existing.has(id)) {
+          modelSelect.append(el('option', { value: id, text: `${id}（已有，可修改）` }));
+        } else {
+          const option = el('option', {
+            value: `__disabled__${id}`,
+            text: `${id}（不在 models.json，不可新建）`,
+          });
+          option.disabled = true;
+          modelSelect.append(option);
+        }
+      }
+      for (const id of existingIds) {
+        if (seen.has(id)) continue;
+        seen.add(id);
+        modelSelect.append(el('option', { value: id, text: `${id}（已有，可修改）` }));
+      }
+      modelSelect.disabled = existingIds.length === 0;
+      if (selected !== undefined && existing.has(selected)) {
+        modelSelect.value = selected;
+      }
+      void providerId;
+    };
+
     const fillFromProvider = (providerId: string): void => {
       const provider = config.providers.find((item) => item.providerId === providerId);
       for (const input of Object.values(fields)) input.value = '';
-      clear(datalist);
-      if (modelSelect !== undefined) {
-        modelSelect.remove();
-        modelSelect = undefined;
-      }
       if (provider === undefined) {
+        setApiSelect('');
+        replaceModelOptions([]);
+        modelSelect.append(el('option', { value: '', text: '（获取模型后在此选择）' }));
+        modelIdInput.readOnly = false;
+        providerInput.readOnly = false;
         statusLine.textContent = '';
         return;
       }
       providerInput.value = provider.providerId;
+      providerInput.readOnly = true;
       baseUrlInput.value = provider.baseUrl;
-      apiInput.value = provider.api;
+      setApiSelect(provider.api);
       if (provider.credential.kind === 'reference') {
         credentialVarInput.value = provider.credential.variable;
       }
+      // 已存在模型：只允许从现有模型中选择并修改，不允许新建。
+      modelIdInput.readOnly = true;
       if (provider.models.length > 0) {
-        // 已有模型列表作为可选项（不占主布局）：填入首个模型，用户可下拉切换。
-        modelSelect = el('select', { 'aria-label': '选择已有模型' }) as HTMLSelectElement;
-        for (const model of provider.models) {
-          modelSelect.append(el('option', { value: model.id, text: model.id }));
-        }
-        modelSelect.addEventListener('change', () => fillFromModel(provider.providerId, modelSelect!.value));
-        datalist.after(modelSelect);
-        fillFromModel(provider.providerId, provider.models[0]!.id);
+        const existingIds = provider.models.map((model) => model.id);
+        const auto = existingIds[0]!;
+        replaceModelOptionsForExisting(provider.providerId, existingIds, [], auto);
+        fillFromModel(provider.providerId, auto);
+      } else {
+        replaceModelOptions([]);
+        modelSelect.append(el('option', { value: '', text: '（无模型）' }));
       }
       statusLine.textContent = '';
     };
+
     providerSelect.addEventListener('change', () => fillFromProvider(providerSelect.value));
+    modelSelect.addEventListener('change', () => {
+      const value = modelSelect.value;
+      if (value === '' || value.startsWith('__disabled__')) return;
+      modelIdInput.value = value;
+      if (hasExisting && providerSelect.value !== '') {
+        fillFromModel(providerSelect.value, value);
+      } else {
+        modelNameInput.value = '';
+      }
+    });
 
     const buildDraft = (): Record<string, unknown> => {
       const providerDraft: Record<string, unknown> = {};
@@ -1688,7 +1778,7 @@ function openConfig(): void {
 
     const fetchModelsForForm = async (): Promise<void> => {
       const baseUrl = baseUrlInput.value.trim();
-      const api = apiInput.value.trim();
+      const api = apiSelect.value.trim();
       if (baseUrl === '' || api === '') {
         statusLine.textContent = '请先填写 API 协议与 baseUrl';
         return;
@@ -1706,18 +1796,35 @@ function openConfig(): void {
             ...(credentialValueInput.value === '' ? {} : { credentialValue: credentialValueInput.value }),
           },
         );
-        clear(datalist);
-        for (const id of result.models) {
-          datalist.append(el('option', { value: id }));
-        }
         if (result.ok) {
-          if (modelIdInput.value.trim() === '' && result.models.length > 0) {
-            modelIdInput.value = result.models[0]!;
+          if (hasExisting) {
+            // 已存在模型：上游列表放进下拉框，但仅 models.json 中已有的模型可选（只能修改）；
+            // 其余模型灰显标注“不可新建”。
+            const provider = config.providers.find((item) => item.providerId === providerSelect.value);
+            const existingIds = provider === undefined ? [] : provider.models.map((model) => model.id);
+            replaceModelOptionsForExisting(
+              providerSelect.value,
+              existingIds,
+              result.models,
+              modelIdInput.value.trim(),
+            );
+          } else if (result.models.length > 0) {
+            // models.json 为空（新建场景）：把获取到的模型列表放进下拉框供选择。
+            replaceModelOptions(
+              result.models,
+              modelIdInput.value.trim() !== '' ? modelIdInput.value.trim() : result.models[0],
+            );
+            if (modelIdInput.value.trim() === '') modelIdInput.value = result.models[0]!;
+          } else {
+            replaceModelOptions([]);
+            modelSelect.append(el('option', { value: '', text: '（上游未返回模型）' }));
           }
           statusLine.textContent =
             result.models.length === 0
               ? `连接成功（${String(result.latencyMs)}ms），但上游未返回模型列表`
-              : `连接成功（${String(result.latencyMs)}ms），获取到 ${String(result.models.length)} 个模型：${result.models.slice(0, 20).join('、')}${result.models.length > 20 ? '…' : ''}`;
+              : hasExisting
+                ? `连接成功（${String(result.latencyMs)}ms），上游共 ${String(result.models.length)} 个模型，已填入下拉框（仅本地已有模型可修改）`
+                : `连接成功（${String(result.latencyMs)}ms），获取到 ${String(result.models.length)} 个模型，已填入下拉框`;
         } else {
           statusLine.textContent = `获取失败：${result.error ?? '未知错误'}`;
         }
@@ -1754,10 +1861,12 @@ function openConfig(): void {
       ),
     );
 
-    if (config.providers.length > 0) {
+    if (hasExisting) {
       const firstId = config.providers[0]!.providerId;
       providerSelect.value = firstId;
       fillFromProvider(firstId);
+    } else {
+      fillFromProvider('');
     }
     panel.append(form);
 
@@ -1921,6 +2030,9 @@ async function saveConfig(method: string, path: string, body: Record<string, unk
   try {
     await apiWrite(method, path, body);
     await refreshBootstrap();
+    // 配置抽屉仍打开时重渲染，确保 revision 与表单状态是最新的（避免下一次保存 config_conflict）。
+    const drawer = document.getElementById('drawer');
+    if (drawer?.classList.contains('open')) openConfig();
     showWarning('配置已保存（新会话生效）');
     renderBanner();
   } catch (error) {
