@@ -633,13 +633,29 @@ function renderAll(): void {
   renderDialogs();
 }
 
+/** 服务端 model_unavailable 的固定文案（与 ERROR_MESSAGES 一致）。 */
+const MODEL_UNAVAILABLE_HINT = '当前模型不可用';
+
+/** 当前会话选中的模型是否在 models.json 候选列表中可用。 */
+function isSelectedModelAvailable(): boolean {
+  const meta = currentSessionMeta();
+  if (meta === undefined || meta.model === null) return false;
+  const candidates = state.bootstrap?.config.candidates ?? [];
+  return candidates.some(
+    (item) => item.provider === meta.model!.provider && item.modelId === meta.model!.modelId,
+  );
+}
+
 function renderHint(): void {
   const container = document.getElementById('composer-hint');
   if (container === null) return;
   clear(container);
+  // 模型已可用时隐藏“当前模型不可用”的旧提示，避免配置修复后残留。
+  const hint =
+    state.hint === MODEL_UNAVAILABLE_HINT && isSelectedModelAvailable() ? '' : state.hint;
   const text = state.serverDown
     ? 'finch web 服务已停止：输入框已禁用。重新运行 finch web start，再执行 finch web open 获取新入口。'
-    : state.hint;
+    : hint;
   container.hidden = text === '';
   if (text !== '') {
     container.textContent = text;
@@ -1300,6 +1316,10 @@ async function refreshBootstrap(): Promise<void> {
     if (!state.dialogs.has(dialog.dialogId)) {
       state.dialogs.set(dialog.dialogId, { view: dialog, hidden: false });
     }
+  }
+  // 配置修复后模型恢复可用：清除残留的“当前模型不可用”提示。
+  if (state.hint === MODEL_UNAVAILABLE_HINT && isSelectedModelAvailable()) {
+    state.hint = '';
   }
   renderAll();
 }
