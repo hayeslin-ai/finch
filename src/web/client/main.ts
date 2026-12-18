@@ -1,0 +1,1444 @@
+/**
+ * Finch Web 前端（原生 TS + DOM，零依赖；D10）。
+ *
+ * 安全约束：
+ * - token 最先从入口 fragment 读取并移除，只存当前 origin 的 sessionStorage 与内存；
+ *   不写 Cookie、不写 localStorage；
+ * - 所有 API（含 SSE fetch）带显式 Authorization: Bearer；
+ * - 动态文本一律 textContent / DOM 属性；仅终态 assistant 内容经安全 Markdown 渲染，
+ *   流式阶段只展示 StreamGuard 已证明安全前缀的纯文本；
+ * - 不加载任何外部静态资源（CSP self）。
+ */
+import { renderMarkdown } from '../shared/markdown.js';
+import {
+  utf8Bytes,
+  type DialogView,
+  type LiveEntry,
+  type ServerEvent,
+  type SessionEvent,
+  type SessionMetaView,
+  type SnapshotSession,
+  type TranscriptEntry,
+} from '../shared/protocol.js';
+
+// ---------------------------------------------------------------------------
+// 认证状态（不落 Cookie / localStorage）
+// ---------------------------------------------------------------------------
+
+const STORAGE_KEY = 'finch.web.token';
+
+function consumeFragmentToken(): string | undefined {
+  if (location.hash.startsWith('#token=')) {
+    const token = decodeURIComponent(location.hash.slice('#token='.length));
+    // 最先移除 fragment：不留在地址栏与历史中。
+    try {
+      history.replaceState(null, '', `${location.pathname}${location.search}`);
+    } catch {
+      location.hash = '';
+    }
+    return token;
+  }
+  return undefined;
+}
+
+const initialToken = consumeFragmentToken();
+if (initialToken !== undefined) {
+  try {
+    sessionStorage.setItem(STORAGE_KEY, initialToken);
+  } catch {
+    // 隐私模式下忽略；仍保留在内存。
+  }
+}
+
+const authToken: string | undefined =
+  initialToken ??
+  (() => {
+    try {
+      return sessionStorage.getItem(STORAGE_KEY) ?? undefined;
+    } catch {
+      return undefined;
+    }
+  })();
+
+let authFailures = 0;
+let streamAbort: AbortController | undefined;
+
+// ---------------------------------------------------------------------------
+// 状态
+// ---------------------------------------------------------------------------
+
+interface WorkspaceView {
+  readonly id: string;
+  readonly path: string;
+  readonly displayName: string;
+  readonly available: boolean;
+  readonly unavailableReason?: string;
+  readonly sessions: SessionMetaView[];
+}
+
+interface BootstrapResponse {
+  serverTime: number;
+  serverEpoch: string;
+  config: {
+    revision: string;
+    remote: Record<string, { configured: boolean; value?: string }>;
+    limits: Record<string, number>;
+    providers: Array<{
+      providerId: string;
+      baseUrl: string;
+      api: string;
+      credential: { kind: 'literal'; configured: boolean } | { kind: 'reference'; variable: string; configured: boolean } | { kind: 'missing' };
+      models: Array<{ id: string; name?: string }>;
+    }>;
+    candidates: Array<{ provider: string; modelId: string }>;
+    issues: Array<{ key: string; reason: string }>;
+  };
+  workspaces: WorkspaceView[];
+  activeRuntimes: Array<{ sessionId: string; workspaceId: string; state: string; runtimeId: string; turnId?: string; commandId?: string }>;
+  pendingDialogs: DialogView[];
+  knowledgeScopes: Array<{ legacyScopeId: string; entryCount: number; bound?: { workspaceHash: string; revision: number } }>;
+  limits: { activeRuntimes: number; globalTurns: number; dialogDefaultTimeoutMs: number; dialogMaxTimeoutMs: number };
+  shuttingDown: boolean;
+}
+
+interface LiveBlock {
+  blockId: string;
+  type: LiveEntry['type'];
+  status: LiveEntry['status'];
+  content: string;
+  thinking?: string;
+  toolName?: string;
+  summary?: string;
+  durationMs?: number;
+  model?: string;
+  level?: 'info' | 'warning' | 'error';
+  pending?: boolean;
+  /** 已持久化终态时保留 seq。 */
+  seq?: number;
+}
+
+interface DialogState {
+  readonly view: DialogView;
+  hidden: boolean;
+}
+
+const state = {
+  bootstrap: undefined as BootstrapResponse | undefined,
+  selectedWorkspaceId: undefined as string | undefined,
+  selectedSessionId: undefined as string | undefined,
+  /** 当前会话的持久条目（按 seq 去重）。 */
+  entries: new Map<number, TranscriptEntry>(),
+  /** 当前会话的实时块（blockId 唯一）。 */
+  liveBlocks: new Map<string, LiveBlock>(),
+  dialogs: new Map<string, DialogState>(),
+  activeSessionIds: new Set<string>(),
+  /** 当前会话进行中的 turnId（用于“停止生成”目标化 abort，D3）。 */
+  currentTurnId: undefined as string | undefined,
+  warnings: [] as string[],
+  inputBusy: false,
+  view: 'chat' as 'chat' | 'empty' | 'config' | 'knowledge' | 'workspace',
+};
+
+function el<K extends keyof HTMLElementTagNameMap>(
+  tag: K,
+  props?: Partial<Record<string, unknown>>,
+  ...children: Array<Node | string | undefined | null>
+): HTMLElementTagNameMap[K] {
+  const node = document.createElement(tag);
+  if (props !== undefined) {
+    for (const [key, value] of Object.entries(props)) {
+      if (value === undefined || value === null) continue;
+      if (key === 'text') {
+        node.textContent = String(value);
+      } else if (key === 'className') {
+        node.className = String(value);
+      } else if (key === 'dataset') {
+        Object.assign(node.dataset, value as Record<string, string>);
+      } else if (key.startsWith('on') && typeof value === 'function') {
+        node.addEventListener(key.slice(2).toLowerCase(), value as EventListener);
+      } else if (key === 'disabled' || key === 'hidden' || key === 'checked' || key === 'selected') {
+        (node as unknown as Record<string, unknown>)[key] = Boolean(value);
+      } else {
+        node.setAttribute(key, String(value));
+      }
+    }
+  }
+  for (const child of children) {
+    if (child === undefined || child === null) continue;
+    node.append(typeof child === 'string' ? document.createTextNode(child) : child);
+  }
+  return node;
+}
+
+function clear(node: Element): void {
+  while (node.firstChild) node.removeChild(node.firstChild);
+}
+
+function formatTime(iso: string | number | undefined): string {
+  if (iso === undefined) return '';
+  const date = typeof iso === 'number' ? new Date(iso) : new Date(iso);
+  if (Number.isNaN(date.getTime())) return '';
+  const pad = (value: number): string => String(value).padStart(2, '0');
+  return `${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`;
+}
+
+// ---------------------------------------------------------------------------
+// API 客户端
+// ---------------------------------------------------------------------------
+
+function newIdempotencyKey(): string {
+  const random = new Uint8Array(16);
+  crypto.getRandomValues(random);
+  const hex = [...random].map((byte) => byte.toString(16).padStart(2, '0')).join('');
+  return `${Date.now()}.${hex}`;
+}
+
+function authHeaders(extra?: Record<string, string>): Record<string, string> {
+  const headers: Record<string, string> = { ...(extra ?? {}) };
+  if (authToken !== undefined) {
+    headers['Authorization'] = `Bearer ${authToken}`;
+  }
+  return headers;
+}
+
+async function apiGet<T>(path: string): Promise<T> {
+  const response = await fetch(path, { headers: authHeaders(), cache: 'no-store' });
+  return handleResponse<T>(response);
+}
+
+async function apiWrite<T>(
+  method: string,
+  path: string,
+  body: unknown,
+): Promise<T> {
+  const response = await fetch(path, {
+    method,
+    headers: authHeaders({
+      'Content-Type': 'application/json',
+      'X-Finch-Request': '1',
+      'Idempotency-Key': newIdempotencyKey(),
+    }),
+    body: JSON.stringify(body ?? {}),
+  });
+  return handleResponse<T>(response);
+}
+
+async function handleResponse<T>(response: Response): Promise<T> {
+  if (response.status === 401 || response.status === 403) {
+    authFailures += 1;
+    if (authFailures >= 3) {
+      showAuthError();
+    }
+    throw new ApiError(response.status, await safeError(response));
+  }
+  authFailures = 0;
+  if (!response.ok) {
+    throw new ApiError(response.status, await safeError(response));
+  }
+  return (await response.json()) as T;
+}
+
+class ApiError extends Error {
+  constructor(
+    readonly status: number,
+    readonly payload: { code: string; message: string; details?: Record<string, unknown> },
+  ) {
+    super(payload.message);
+  }
+}
+
+async function safeError(response: Response): Promise<{ code: string; message: string; details?: Record<string, unknown> }> {
+  try {
+    const body = (await response.json()) as { error?: { code?: string; message?: string; details?: Record<string, unknown> } };
+    if (body.error !== undefined) {
+      return {
+        code: body.error.code ?? 'unknown',
+        message: body.error.message ?? '请求失败',
+        ...(body.error.details === undefined ? {} : { details: body.error.details }),
+      };
+    }
+  } catch {
+    // 非法响应体。
+  }
+  return { code: 'unknown', message: `请求失败（HTTP ${String(response.status)}）` };
+}
+
+// ---------------------------------------------------------------------------
+// SSE（fetch + ReadableStream；显式 Authorization）
+// ---------------------------------------------------------------------------
+
+async function connectEvents(): Promise<void> {
+  if (authToken === undefined) {
+    showAuthError();
+    return;
+  }
+  streamAbort?.abort();
+  streamAbort = new AbortController();
+  try {
+    const response = await fetch('/api/events', {
+      headers: authHeaders({ Accept: 'text/event-stream' }),
+      signal: streamAbort.signal,
+      cache: 'no-store',
+    });
+    if (!response.ok || response.body === null) {
+      throw new Error('SSE 连接失败');
+    }
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let boundary = buffer.indexOf('\n\n');
+      while (boundary >= 0) {
+        const frame = buffer.slice(0, boundary);
+        buffer = buffer.slice(boundary + 2);
+        boundary = buffer.indexOf('\n\n');
+        handleSseFrame(frame);
+      }
+    }
+    if (!state.bootstrap?.shuttingDown) {
+      scheduleReconnect();
+    }
+  } catch {
+    if (!streamAbort.signal.aborted) {
+      scheduleReconnect();
+    }
+  }
+}
+
+let reconnectDelay = 500;
+
+function scheduleReconnect(): void {
+  if (authFailures >= 3) return;
+  setTimeout(() => {
+    reconnectDelay = Math.min(reconnectDelay * 2, 5000);
+    void connectEvents().then(() => reconcileAfterReconnect());
+  }, reconnectDelay);
+}
+
+function handleSseFrame(frame: string): void {
+  let eventName = 'message';
+  const dataLines: string[] = [];
+  for (const line of frame.split('\n')) {
+    if (line.startsWith('event:')) eventName = line.slice(6).trim();
+    else if (line.startsWith('data:')) dataLines.push(line.slice(5).trimStart());
+  }
+  if (dataLines.length === 0) return;
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(dataLines.join('\n'));
+  } catch {
+    return;
+  }
+  if (eventName === 'snapshot') {
+    handleSnapshot(parsed as ServerEvent & { type: 'snapshot' });
+  } else if (eventName === 'ping') {
+    // 心跳。
+  } else if (eventName === 'server.shutdown') {
+    state.warnings.push('服务正在关闭');
+    renderBanner();
+  } else {
+    applySessionEvent(parsed as SessionEvent);
+  }
+}
+
+function handleSnapshot(snapshot: Extract<ServerEvent, { type: 'snapshot' }>): void {
+  if (state.bootstrap !== undefined) {
+    state.bootstrap.serverEpoch = snapshot.serverEpoch;
+  }
+  const active = new Set<string>();
+  for (const item of snapshot.sessions as SnapshotSession[]) {
+    active.add(item.sessionId);
+    for (const dialog of item.pendingDialogs) {
+      state.dialogs.set(dialog.dialogId, { view: dialog, hidden: state.dialogs.get(dialog.dialogId)?.hidden ?? false });
+    }
+  }
+  state.activeSessionIds = active;
+  // 本会话断线期间可能结束的 streaming 块：按 snapshot.activeBlockIds 与 block 补查收敛。
+  const current = state.selectedSessionId;
+  const activeIds = new Set<string>();
+  for (const item of snapshot.sessions as SnapshotSession[]) {
+    if (item.sessionId === current) {
+      for (const blockId of item.activeBlockIds) activeIds.add(blockId);
+    }
+  }
+  for (const [blockId, block] of [...state.liveBlocks]) {
+    if (block.status === 'streaming' && block.type === 'assistant' && !activeIds.has(blockId)) {
+      void reconcileBlock(current, blockId);
+    }
+  }
+  void reconcileAfterReconnect();
+  renderAll();
+}
+
+async function reconcileAfterReconnect(): Promise<void> {
+  if (state.selectedSessionId === undefined) return;
+  try {
+    const transcript = await apiGet<{
+      entries: TranscriptEntry[];
+      live: LiveBlock[];
+      meta: SessionMetaView;
+    }>(`/api/sessions/${encodeURIComponent(state.selectedSessionId)}/transcript`);
+    for (const entry of transcript.entries) {
+      state.entries.set(entry.seq, entry);
+      if (entry.type === 'assistant' || entry.type === 'tool' || entry.type === 'user') {
+        const live = state.liveBlocks.get(entry.blockId);
+        if (live !== undefined && live.status === 'streaming') {
+          state.liveBlocks.delete(entry.blockId);
+        }
+      }
+    }
+    for (const live of transcript.live) {
+      state.liveBlocks.set(live.blockId, { ...live });
+    }
+    // 本地仍未终态且不在 active 中的块：补查持久终态（block 接口），失败显示 resync_error。
+    for (const [blockId, block] of [...state.liveBlocks]) {
+      if (block.status === 'streaming') {
+        const persistence = transcript.entries.some((entry) => entry.blockId === blockId);
+        if (!persistence) {
+          void reconcileBlock(state.selectedSessionId, blockId);
+        }
+      }
+    }
+    renderAll();
+  } catch {
+    // 会话可能已删除：忽略。
+  }
+}
+
+async function reconcileBlock(sessionId: string | undefined, blockId: string): Promise<void> {
+  if (sessionId === undefined) return;
+  try {
+    const response = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/blocks/${encodeURIComponent(blockId)}`, {
+      headers: authHeaders(),
+      cache: 'no-store',
+    });
+    if (response.status === 404) {
+      state.liveBlocks.delete(blockId);
+      state.warnings.push('resync_error：块已不可用');
+      renderAll();
+      return;
+    }
+    if (!response.ok) {
+      state.liveBlocks.delete(blockId);
+      state.warnings.push('resync_error：补查失败');
+      renderAll();
+      return;
+    }
+    const payload = (await response.json()) as { state: string; entry?: TranscriptEntry };
+    if (payload.state === 'final' && payload.entry !== undefined) {
+      state.entries.set(payload.entry.seq, payload.entry);
+      state.liveBlocks.delete(blockId);
+      renderThread();
+    }
+  } catch {
+    state.liveBlocks.delete(blockId);
+    state.warnings.push('resync_error');
+    renderAll();
+  }
+}
+
+function isForSelected(event: SessionEvent): boolean {
+  return state.selectedSessionId !== undefined && event.sessionId === state.selectedSessionId;
+}
+
+function applySessionEvent(event: SessionEvent): void {
+  switch (event.type) {
+    case 'entry.append': {
+      if (!isForSelected(event)) return;
+      const { seq: _ignoredSeq, ...entryRest } = event.entry;
+      void _ignoredSeq;
+      const live: LiveBlock = { ...entryRest };
+      // user 条目在持久后由 entry.final 补 seq；此处展示 pending。
+      if (live.type === 'user') {
+        state.liveBlocks.set(live.blockId, { ...live, status: 'streaming', pending: true });
+      } else {
+        state.liveBlocks.set(live.blockId, live);
+      }
+      renderThread();
+      return;
+    }
+    case 'entry.patch': {
+      if (!isForSelected(event)) return;
+      const block = state.liveBlocks.get(event.blockId);
+      if (block === undefined) return;
+      block.content = event.content;
+      if (event.thinking !== undefined) block.thinking = event.thinking;
+      renderThread();
+      return;
+    }
+    case 'entry.final': {
+      if (!isForSelected(event)) return;
+      const entry = event.entry;
+      const existing = state.liveBlocks.get(entry.blockId);
+      // block 终态唯一：已经终止的 streaming 投影以持久终态替换。
+      state.entries.set(entry.seq, entry);
+      state.liveBlocks.delete(entry.blockId);
+      if (existing?.type === 'user' || entry.type === 'user') {
+        renderSidebar();
+      }
+      renderThread();
+      return;
+    }
+    case 'turn.state': {
+      if (!isForSelected(event)) return;
+      state.inputBusy = event.state !== 'idle' && event.state !== 'interrupted' && event.state !== 'error' && event.state !== 'persistence_error';
+      state.currentTurnId = state.inputBusy ? event.turnId : undefined;
+      renderComposer();
+      renderHeader();
+      return;
+    }
+    case 'dialog.request': {
+      state.dialogs.set(event.dialog.dialogId, { view: event.dialog, hidden: false });
+      renderDialogs();
+      renderSidebar();
+      return;
+    }
+    case 'dialog.resolved': {
+      state.dialogs.delete(event.dialogId);
+      renderDialogs();
+      return;
+    }
+    case 'session.meta': {
+      const workspace = state.bootstrap?.workspaces.find((item) => item.id === event.sessionId);
+      void workspace;
+      if (state.bootstrap !== undefined) {
+        for (const item of state.bootstrap.workspaces) {
+          const index = item.sessions.findIndex((session) => session.sessionId === event.meta.sessionId);
+          if (index >= 0) {
+            item.sessions[index] = event.meta;
+          }
+        }
+      }
+      if (isForSelected(event)) {
+        renderHeader();
+      }
+      renderSidebar();
+      return;
+    }
+    case 'warning': {
+      if (isForSelected(event)) {
+        state.warnings.push(event.message);
+        renderBanner();
+      }
+      return;
+    }
+    default:
+      return;
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 渲染
+// ---------------------------------------------------------------------------
+
+function showAuthError(): void {
+  const root = document.getElementById('app');
+  if (root === null) return;
+  clear(root);
+  root.append(
+    el(
+      'div',
+      { className: 'auth-error' },
+      el('h1', { text: '需要重新打开 Finch Web' }),
+      el('p', { text: '认证已失效。请运行 finch web open，或在终端复制新的入口地址。' }),
+    ),
+  );
+}
+
+function renderAll(): void {
+  renderBanner();
+  renderSidebar();
+  renderHeader();
+  renderThread();
+  renderComposer();
+  renderDialogs();
+}
+
+function renderBanner(): void {
+  const container = document.getElementById('banner');
+  if (container === null) return;
+  clear(container);
+  if (state.warnings.length > 0) {
+    const last = state.warnings.slice(-3);
+    for (const warning of last) {
+      container.append(
+        el('div', { className: 'banner warning' }, el('span', { text: warning }), el('button', { className: 'ghost', text: '忽略', onClick: () => {
+          const index = state.warnings.indexOf(warning);
+          if (index >= 0) state.warnings.splice(index, 1);
+          renderBanner();
+        } })),
+      );
+    }
+  }
+}
+
+function renderSidebar(): void {
+  const sidebar = document.getElementById('sidebar');
+  if (sidebar === null) return;
+  clear(sidebar);
+  const bootstrap = state.bootstrap;
+  sidebar.append(
+    el(
+      'div',
+      { className: 'brand-row' },
+      el('span', { className: 'brand', text: 'Finch' }),
+      el('span', { className: 'spacer' }),
+      el('button', { className: 'icon-btn', title: '配置', text: '⚙', onClick: () => openConfig() }),
+      el('button', { className: 'icon-btn', title: '添加工作区', text: '＋', onClick: () => openWorkspacePicker() }),
+    ),
+  );
+  sidebar.append(
+    el('button', {
+      className: 'new-session',
+      text: '＋ 新建会话',
+      onClick: () => {
+        void createNewSession();
+      },
+    }),
+  );
+  const list = el('div', { className: 'ws-list' });
+  if (bootstrap === undefined) {
+    list.append(el('div', { className: 'muted', text: '加载中…' }));
+  } else if (bootstrap.workspaces.length === 0) {
+    list.append(el('div', { className: 'muted', text: '尚无工作区。点击 ＋ 添加本地仓库目录。' }));
+  }
+  for (const workspace of bootstrap?.workspaces ?? []) {
+    const section = el('section', { className: 'ws' });
+    const head = el(
+      'button',
+      {
+        className: 'ws-head',
+        onClick: () => {
+          state.selectedWorkspaceId = workspace.id;
+          renderSidebar();
+        },
+      },
+      el('span', { className: 'ws-name', text: workspace.displayName }),
+      el('span', { className: 'ws-path', text: workspace.path, title: workspace.path }),
+      workspace.available ? undefined : el('span', { className: 'tag', text: '不可用' }),
+    );
+    section.append(head);
+    if (workspace.id === state.selectedWorkspaceId || state.selectedWorkspaceId === undefined) {
+      const sessions = el('ul', { className: 'sessions' });
+      if (workspace.sessions.length === 0) {
+        sessions.append(el('li', { className: 'muted small', text: '暂无会话' }));
+      }
+      for (const session of workspace.sessions) {
+        const running = state.activeSessionIds.has(session.sessionId);
+        const item = el(
+          'li',
+          {
+            className: `session${session.sessionId === state.selectedSessionId ? ' active' : ''}`,
+            onClick: () => {
+              void selectSession(workspace.id, session.sessionId);
+            },
+          },
+          el('span', { className: `dot ${running ? 'running' : 'done'}` }),
+          el('span', { className: 's-title', text: session.title || '新会话', title: session.title }),
+          el('span', { className: 's-meta', text: formatTime(session.updatedAt) }),
+        );
+        sessions.append(item);
+      }
+      section.append(sessions);
+    }
+    list.append(section);
+  }
+  sidebar.append(list);
+}
+
+function currentSessionMeta(): SessionMetaView | undefined {
+  for (const workspace of state.bootstrap?.workspaces ?? []) {
+    const found = workspace.sessions.find((session) => session.sessionId === state.selectedSessionId);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
+function renderHeader(): void {
+  const header = document.getElementById('chat-header');
+  if (header === null) return;
+  clear(header);
+  const meta = currentSessionMeta();
+  if (meta === undefined) {
+    header.append(el('div', { className: 'chat-title', text: '选择或新建会话' }));
+    return;
+  }
+  const modelLabel = meta.model === null ? '未选择模型' : `${meta.model.provider}/${meta.model.modelId}`;
+  const budget = meta.budget;
+  const consumedPct = Math.min(100, Math.round((budget.consumedMs / Math.max(1, budget.totalMs)) * 100));
+  header.append(
+    el(
+      'div',
+      { className: 'head-main' },
+      el('div', { className: 'chat-title', text: meta.title || '新会话' }),
+      el(
+        'div',
+        { className: 'head-meta' },
+        el('span', { className: 'chip', text: modelLabel }),
+        el('span', { className: 'chip', text: `查询 ${String(budget.queriesUsed)}/${String(budget.maxQueries)}` }),
+        el('span', { className: 'chip', text: `预算已用 ${String(consumedPct)}%` }),
+        meta.truncated ? el('span', { className: 'chip warn', text: '已截断' }) : undefined,
+        (() => {
+          const runtime = state.bootstrap?.activeRuntimes.find((item) => item.sessionId === meta.sessionId);
+          return runtime === undefined
+            ? undefined
+            : el('span', { className: 'chip', text: runtime.state });
+        })(),
+      ),
+    ),
+    el(
+      'div',
+      { className: 'head-actions' },
+      el('button', { className: 'ghost-btn', text: '重命名', onClick: () => void renameCurrent() }),
+      el('button', { className: 'ghost-btn danger', text: '删除', onClick: () => void deleteCurrent() }),
+    ),
+  );
+}
+
+function renderThread(): void {
+  const thread = document.getElementById('thread');
+  if (thread === null) return;
+  clear(thread);
+  const metas = currentSessionMeta();
+  if (metas === undefined) {
+    thread.append(renderEmptyState());
+    return;
+  }
+  // 合并持久条目（按 seq）与实时块（未终态的 streaming/pending）。
+  type Item = { kind: 'entry'; entry: TranscriptEntry } | { kind: 'live'; block: LiveBlock };
+  const items: Item[] = [];
+  for (const entry of [...state.entries.values()].sort((a, b) => a.seq - b.seq)) {
+    // 若对应 live 仍存在且未终态（user pending），先不渲染持久条目以保持顺序由 live 决定。
+    items.push({ kind: 'entry', entry });
+  }
+  for (const block of state.liveBlocks.values()) {
+    if (block.status === 'streaming') {
+      if (block.type === 'user') {
+        // user pending：在最后展示（发起中）。
+        items.push({ kind: 'live', block });
+      } else {
+        items.push({ kind: 'live', block });
+      }
+    }
+  }
+  if (items.length === 0) {
+    thread.append(
+      el(
+        'div',
+        { className: 'empty' },
+        el('h2', { text: '开始一次诊断' }),
+        el('p', { text: '粘贴日志、使用 @文件 授权本地日志，或输入 /remote <目标IP> <诉求> 发起远程只读查询。' }),
+      ),
+    );
+    return;
+  }
+  for (const item of items) {
+    if (item.kind === 'entry') {
+      thread.append(renderEntry(item.entry));
+    } else {
+      thread.append(renderLiveBlock(item.block));
+    }
+  }
+  thread.scrollTop = thread.scrollHeight;
+}
+
+function renderEmptyState(): HTMLElement {
+  return el(
+    'div',
+    { className: 'empty' },
+    el('h2', { text: '开始一次诊断' }),
+    el('p', { text: '先在左侧选择工作区并新建会话。' }),
+  );
+}
+
+function renderEntry(entry: TranscriptEntry): HTMLElement {
+  if (entry.type === 'user') {
+    return el('div', { className: 'msg user' }, el('div', { className: 'bubble', text: entry.content }));
+  }
+  if (entry.type === 'assistant') {
+    return renderAssistant(entry.blockId, entry.content, entry.status, entry.thinking, entry.model);
+  }
+  if (entry.type === 'tool') {
+    return renderTool(entry.blockId, entry.toolName, entry.summary, entry.durationMs, 'final', entry.content);
+  }
+  return el('div', { className: `msg notice ${entry.level ?? 'info'}` }, el('span', { text: entry.content }));
+}
+
+function renderLiveBlock(block: LiveBlock): HTMLElement {
+  if (block.type === 'user') {
+    return el(
+      'div',
+      { className: 'msg user' },
+      el('div', { className: 'bubble pending' }, el('span', { text: block.content }), el('span', { className: 'pending-tag', text: '受理中…' })),
+    );
+  }
+  if (block.type === 'assistant') {
+    return renderAssistant(block.blockId, block.content, block.status, block.thinking, block.model);
+  }
+  if (block.type === 'tool') {
+    return renderTool(block.blockId, block.toolName ?? 'tool', block.summary ?? '', block.durationMs, block.status, block.content);
+  }
+  return el('div', { className: `msg notice ${block.level ?? 'info'}` }, el('span', { text: block.content }));
+}
+
+function renderAssistant(
+  blockId: string,
+  content: string,
+  status: string,
+  thinking: string | undefined,
+  model: string | undefined,
+): HTMLElement {
+  const wrapper = el('div', { className: 'msg assistant', dataset: { blockId } });
+  if (thinking !== undefined && thinking !== '') {
+    wrapper.append(
+      el('details', { className: 'thinking', open: true }, el('summary', { text: '思考' }), el('pre', { text: thinking })),
+    );
+  }
+  if (status === 'streaming') {
+    // 流式：只展示已证明安全前缀的纯文本，不做 Markdown 解析。
+    wrapper.append(el('div', { className: 'stream-text', text: content === '' ? '…' : content }));
+    return wrapper;
+  }
+  if (status === 'final') {
+    // 终态再渲染安全 Markdown（renderMarkdown 先转义后生成固定标签）。
+    const body = el('div', { className: 'markdown' });
+    body.innerHTML = renderMarkdown(content);
+    wrapper.append(body);
+    if (model !== undefined) wrapper.append(el('div', { className: 'msg-model', text: model }));
+    return wrapper;
+  }
+  wrapper.append(el('div', { className: 'stream-text terminal' }, el('span', { text: content }), el('span', { className: 'tag', text: status })));
+  return wrapper;
+}
+
+function renderTool(
+  blockId: string,
+  toolName: string,
+  summary: string,
+  durationMs: number | undefined,
+  status: string,
+  content: string,
+): HTMLElement {
+  const details = el('details', { className: 'tool', dataset: { blockId } });
+  details.append(
+    el(
+      'summary',
+      {},
+      el('span', { className: 'tool-name', text: toolName }),
+      el('span', { className: 'tool-summary', text: summary }),
+      el('span', { className: 'tool-status', text: status === 'streaming' ? '执行中…' : durationMs === undefined ? '' : `${String(durationMs)}ms` }),
+    ),
+  );
+  if (content !== '') {
+    details.append(el('pre', { text: content }));
+  }
+  return details;
+}
+
+function renderComposer(): void {
+  const composer = document.getElementById('composer');
+  if (composer === null) return;
+  clear(composer);
+  const disabled = state.selectedSessionId === undefined;
+  const textarea = el('textarea', {
+    id: 'composer-input',
+    placeholder: disabled ? '先选择或新建会话…' : '输入日志、@ 附件或 / 命令…',
+    rows: 3,
+    disabled,
+  });
+  const send = el('button', {
+    className: 'send-btn',
+    text: state.inputBusy ? '停止生成' : '发送',
+    disabled,
+    onClick: () => {
+      if (state.inputBusy) {
+        void stopGeneration();
+      } else {
+        void sendMessage();
+      }
+    },
+  });
+  composer.append(textarea, send);
+  textarea.addEventListener('keydown', (event) => {
+    const ke = event as KeyboardEvent;
+    if (ke.key === 'Enter' && !ke.shiftKey) {
+      ke.preventDefault();
+      void sendMessage();
+    }
+  });
+}
+
+function currentInputValue(): string {
+  const input = document.getElementById('composer-input') as HTMLTextAreaElement | null;
+  return input?.value ?? '';
+}
+
+function clearInput(): void {
+  const input = document.getElementById('composer-input') as HTMLTextAreaElement | null;
+  if (input !== null) input.value = '';
+}
+
+function renderDialogs(): void {
+  const container = document.getElementById('dialog-layer');
+  if (container === null) return;
+  clear(container);
+  const visible = [...state.dialogs.values()].filter((dialog) => !dialog.hidden);
+  for (const { view } of visible) {
+    const modal = el('div', { className: 'modal-backdrop', onClick: (event: Event) => {
+      // 点击遮罩不结算：Esc/关闭按钮仅隐藏。
+      event.stopPropagation();
+    } });
+    const card = el('div', { className: 'modal-card', role: 'dialog', 'aria-modal': 'true' });
+    card.append(el('div', { className: 'modal-title', text: view.title }));
+    if (view.message !== undefined) {
+      card.append(el('pre', { className: 'modal-message', text: view.message }));
+    }
+    const actions = el('div', { className: 'modal-actions' });
+    if (view.kind === 'confirm') {
+      // 默认焦点“取消”：不可逆操作安全默认。
+      const cancelBtn = el('button', { className: 'btn', text: '取消', 'data-focus': 'true', onClick: () => void respondDialog(view.dialogId, { cancelled: true }) });
+      const okBtn = el('button', { className: 'btn primary', text: '确认', onClick: () => void respondDialog(view.dialogId, { confirmed: true }) });
+      actions.append(cancelBtn, okBtn);
+      card.append(actions);
+    } else if (view.kind === 'select') {
+      for (const option of view.options ?? []) {
+        actions.append(el('button', { className: 'btn', text: option, onClick: () => void respondDialog(view.dialogId, { value: option }) }));
+      }
+      actions.append(el('button', { className: 'btn', text: '取消', 'data-focus': 'true', onClick: () => void respondDialog(view.dialogId, { cancelled: true }) }));
+      card.append(actions);
+    } else if (view.kind === 'input' || view.kind === 'editor') {
+      const field = view.kind === 'editor'
+        ? el('textarea', { className: 'modal-input', rows: 5, placeholder: view.placeholder ?? '' })
+        : el('input', { className: 'modal-input', type: 'text', placeholder: view.placeholder ?? '' });
+      if (view.prefill !== undefined) (field as HTMLInputElement | HTMLTextAreaElement).value = view.prefill;
+      actions.append(
+        el('button', {
+          className: 'btn primary',
+          text: '提交',
+          onClick: () => void respondDialog(view.dialogId, { value: (field as HTMLInputElement).value }),
+        }),
+        el('button', { className: 'btn', text: '取消', onClick: () => void respondDialog(view.dialogId, { cancelled: true }) }),
+      );
+      card.append(field, actions);
+    }
+    // 隐藏按钮：Esc 等价（只隐藏，不结算）。
+    card.append(
+      el('button', {
+        className: 'modal-hide',
+        text: '稍后处理（Esc）',
+        onClick: () => {
+          const stateDialog = state.dialogs.get(view.dialogId);
+          if (stateDialog !== undefined) stateDialog.hidden = true;
+          renderDialogs();
+        },
+      }),
+    );
+    modal.append(card);
+    container.append(modal);
+  }
+  // 显示待确认条（隐藏后仍可重开）。
+  const reopen = el('div', { className: 'dialog-banner' });
+  for (const [dialogId, stateDialog] of state.dialogs) {
+    if (!stateDialog.hidden) continue;
+    reopen.append(
+      el('button', {
+        className: 'banner-btn',
+        text: `待确认：${stateDialog.view.title.slice(0, 40)}`,
+        onClick: () => {
+          stateDialog.hidden = false;
+          renderDialogs();
+        },
+      }),
+    );
+  }
+  if (reopen.childElementCount > 0) container.append(reopen);
+  // 默认焦点“取消”按钮。
+  const focusTarget = container.querySelector<HTMLElement>('[data-focus="true"]');
+  focusTarget?.focus();
+}
+
+async function respondDialog(dialogId: string, payload: Record<string, unknown>): Promise<void> {
+  try {
+    await apiWrite('POST', '/api/ui-response', { dialogId, ...payload });
+    state.dialogs.delete(dialogId);
+    renderDialogs();
+  } catch (error) {
+    state.warnings.push(error instanceof Error ? error.message : '提交失败');
+    renderBanner();
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 动作
+// ---------------------------------------------------------------------------
+
+async function refreshBootstrap(): Promise<void> {
+  state.bootstrap = await apiGet<BootstrapResponse>('/api/bootstrap');
+  for (const dialog of state.bootstrap.pendingDialogs) {
+    if (!state.dialogs.has(dialog.dialogId)) {
+      state.dialogs.set(dialog.dialogId, { view: dialog, hidden: false });
+    }
+  }
+  renderAll();
+}
+
+async function createNewSession(): Promise<void> {
+  const workspaceId = state.selectedWorkspaceId ?? state.bootstrap?.workspaces[0]?.id;
+  if (workspaceId === undefined) {
+    openWorkspacePicker();
+    return;
+  }
+  try {
+    const created = await apiWrite<{ session: SessionMetaView }>(
+      'POST',
+      `/api/workspaces/${encodeURIComponent(workspaceId)}/sessions`,
+      {},
+    );
+    await refreshBootstrap();
+    state.selectedWorkspaceId = workspaceId;
+    state.selectedSessionId = created.session.sessionId;
+    state.entries.clear();
+    state.liveBlocks.clear();
+    renderAll();
+  } catch (error) {
+    state.warnings.push(error instanceof Error ? error.message : '创建会话失败');
+    renderBanner();
+  }
+}
+
+async function selectSession(workspaceId: string, sessionId: string): Promise<void> {
+  state.selectedWorkspaceId = workspaceId;
+  state.selectedSessionId = sessionId;
+  state.entries.clear();
+  state.liveBlocks.clear();
+  try {
+    const transcript = await apiGet<{ entries: TranscriptEntry[]; live: LiveBlock[] }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/transcript`,
+    );
+    for (const entry of transcript.entries) state.entries.set(entry.seq, entry);
+    for (const live of transcript.live) state.liveBlocks.set(live.blockId, live);
+  } catch {
+    // 会话可能损坏：保留空视图并显示 warning。
+    state.warnings.push('读取转录失败');
+  }
+  renderAll();
+}
+
+async function sendMessage(): Promise<void> {
+  const sessionId = state.selectedSessionId;
+  if (sessionId === undefined) return;
+  const text = currentInputValue().trim();
+  if (text === '') return;
+  if (utf8Bytes(text) > 1024 * 1024) {
+    state.warnings.push('消息超过 1 MiB 上限');
+    renderBanner();
+    return;
+  }
+  clearInput();
+  try {
+    await apiWrite('POST', `/api/sessions/${encodeURIComponent(sessionId)}/message`, { text });
+  } catch (error) {
+    state.warnings.push(error instanceof Error ? error.message : '发送失败');
+    renderBanner();
+  }
+}
+
+async function stopGeneration(): Promise<void> {
+  const sessionId = state.selectedSessionId;
+  if (sessionId === undefined) return;
+  const runtime = state.bootstrap?.activeRuntimes.find((item) => item.sessionId === sessionId);
+  const turnId = state.currentTurnId ?? runtime?.turnId;
+  if (turnId === undefined) return;
+  try {
+    await apiWrite('POST', `/api/sessions/${encodeURIComponent(sessionId)}/abort`, { turnId });
+  } catch (error) {
+    state.warnings.push(error instanceof Error ? error.message : '停止失败');
+    renderBanner();
+  }
+}
+
+async function renameCurrent(): Promise<void> {
+  const sessionId = state.selectedSessionId;
+  if (sessionId === undefined) return;
+  const title = prompt('新的会话标题');
+  if (title === null || title.trim() === '') return;
+  try {
+    await apiWrite('PATCH', `/api/sessions/${encodeURIComponent(sessionId)}`, { title: title.trim() });
+    await refreshBootstrap();
+  } catch (error) {
+    state.warnings.push(error instanceof Error ? error.message : '重命名失败');
+    renderBanner();
+  }
+}
+
+async function deleteCurrent(): Promise<void> {
+  const sessionId = state.selectedSessionId;
+  if (sessionId === undefined) return;
+  const confirmed = confirm('确认删除该会话？此操作不可撤销。');
+  if (!confirmed) return;
+  try {
+    await apiWrite('DELETE', `/api/sessions/${encodeURIComponent(sessionId)}`, { confirm: true });
+    state.selectedSessionId = undefined;
+    state.entries.clear();
+    state.liveBlocks.clear();
+    await refreshBootstrap();
+  } catch (error) {
+    state.warnings.push(error instanceof Error ? error.message : '删除失败');
+    renderBanner();
+  }
+}
+
+function openConfig(): void {
+  const drawer = document.getElementById('drawer');
+  if (drawer === null) return;
+  clear(drawer);
+  drawer.classList.add('open');
+  const bootstrap = state.bootstrap;
+  if (bootstrap === undefined) return;
+  const config = bootstrap.config;
+
+  const tabBar = el('div', { className: 'tabs' });
+  const panels = el('div', { className: 'panels' });
+  const makeTab = (label: string, render: () => HTMLElement): void => {
+    const panel = render();
+    panel.hidden = true;
+    const tab = el('button', { className: 'tab', text: label, onClick: () => {
+      for (const child of panels.children) (child as HTMLElement).hidden = true;
+      for (const child of tabBar.children) child.classList.remove('active');
+      panel.hidden = false;
+      tab.classList.add('active');
+    } });
+    tab.classList.add('tab');
+    tabBar.append(tab);
+    panels.append(panel);
+    if (panels.childElementCount === 1) {
+      panel.hidden = false;
+      tab.classList.add('active');
+    }
+  };
+
+  // 模型面板
+  makeTab('模型', () => {
+    const panel = el('div', { className: 'panel' });
+    panel.append(el('h3', { text: '当前模型 provider' }));
+    for (const provider of config.providers) {
+      const cred =
+        provider.credential.kind === 'reference'
+          ? `引用 ${provider.credential.variable}（${provider.credential.configured ? '已配置' : '未设置'}）`
+          : provider.credential.kind === 'literal'
+            ? '字面量已配置'
+            : '未配置';
+      panel.append(
+        el(
+          'div',
+          { className: 'config-item' },
+          el('b', { text: provider.providerId }),
+          el('span', { text: ` · ${provider.api} · ${provider.baseUrl}` }),
+          el('div', { className: 'muted small', text: `凭证：${cred}` }),
+        ),
+      );
+    }
+    const form = el('div', { className: 'config-form' });
+    const fields: Record<string, HTMLInputElement> = {};
+    for (const [key, label, placeholder] of [
+      ['providerId', 'provider 名称', 'myprovider'],
+      ['baseUrl', 'baseUrl', 'https://…/v1'],
+      ['api', 'api 协议', 'openai-responses'],
+      ['modelId', '模型 ID', 'group/model'],
+      ['modelName', '模型显示名', ''],
+      ['credentialVar', '凭证变量名（reference 模式）', 'MODEL_API_KEY'],
+      ['credentialValue', '凭证值（literal 模式或写入 .env）', ''],
+    ] as const) {
+      const input = el('input', { type: 'password', placeholder: placeholder || label, 'aria-label': label });
+      fields[key] = input;
+      form.append(el('label', { className: 'field' }, el('span', { text: label }), input));
+    }
+    const modeSelect = el('select', {});
+    for (const mode of ['', 'keep', 'reference', 'literal']) {
+      modeSelect.append(el('option', { value: mode, text: mode === '' ? '自动推导（默认）' : mode }));
+    }
+    form.append(el('label', { className: 'field' }, el('span', { text: 'credentialMode' }), modeSelect));
+    form.append(
+      el('button', {
+        className: 'btn primary',
+        text: '保存 provider',
+        onClick: () => {
+          const providerDraft: Record<string, unknown> = {};
+          for (const [key, input] of Object.entries(fields)) {
+            if (input.value !== '') providerDraft[key] = input.value;
+          }
+          if (modeSelect.value !== '') providerDraft['credentialMode'] = modeSelect.value;
+          void saveConfig(
+            'PUT',
+            '/api/config/provider',
+            { revision: config.revision, providerDraft },
+          );
+        },
+      }),
+    );
+    panel.append(form);
+    return panel;
+  });
+
+  // 远程面板
+  makeTab('远程', () => {
+    const panel = el('div', { className: 'panel' });
+    panel.append(el('h3', { text: '堡垒机与远程配置（.env）' }));
+    const inputs: Record<string, HTMLInputElement> = {};
+    for (const key of ['JUMP_HOST', 'JUMP_PORT', 'JUMP_USER', 'APP_GROUP', 'APP_USER', 'LOG_DIR', 'JUMP_PASSWORD', 'MFA_SECRET']) {
+      const current = config.remote[key];
+      const isSecret = key === 'JUMP_PASSWORD' || key === 'MFA_SECRET';
+      const input = el('input', {
+        type: isSecret ? 'password' : 'text',
+        placeholder: isSecret ? (current?.configured ? '已配置（输入新值替换）' : '未配置') : (current?.value ?? ''),
+      });
+      inputs[key] = input;
+      panel.append(el('label', { className: 'field' }, el('span', { text: key }), input));
+    }
+    panel.append(
+      el('button', {
+        className: 'btn primary',
+        text: '保存远程配置',
+        onClick: () => {
+          const values: Record<string, string> = {};
+          for (const [key, input] of Object.entries(inputs)) {
+            if (input.value !== '') values[key] = input.value;
+          }
+          void saveConfig('PUT', '/api/config/env', { revision: config.revision, values });
+        },
+      }),
+    );
+    return panel;
+  });
+
+  // 限额面板
+  makeTab('限额', () => {
+    const panel = el('div', { className: 'panel' });
+    panel.append(el('h3', { text: '探查限额' }));
+    const inputs: Record<string, HTMLInputElement> = {};
+    for (const [key, value] of Object.entries(config.limits)) {
+      const input = el('input', { type: 'text', value: String(value) });
+      inputs[key] = input;
+      panel.append(el('label', { className: 'field' }, el('span', { text: key }), input));
+    }
+    panel.append(
+      el('button', {
+        className: 'btn primary',
+        text: '保存限额',
+        onClick: () => {
+          const values: Record<string, string> = {};
+          for (const [key, input] of Object.entries(inputs)) {
+            values[key] = input.value;
+          }
+          void saveConfig('PUT', '/api/config/env', { revision: config.revision, values });
+        },
+      }),
+    );
+    return panel;
+  });
+
+  // 旧知识作用域关联面板（D2）。
+  makeTab('旧知识', () => {
+    const panel = el('div', { className: 'panel' });
+    panel.append(el('h3', { text: '旧知识作用域关联' }));
+    const wsId = state.selectedWorkspaceId ?? bootstrap.workspaces[0]?.id;
+    const scopes = bootstrap.knowledgeScopes;
+    if (scopes.length === 0) {
+      panel.append(el('div', { className: 'muted small', text: '未发现旧 basename 作用域的知识条目。' }));
+      return panel;
+    }
+    for (const scope of scopes) {
+      const bound = scope.bound;
+      const line = el('div', { className: 'config-item' });
+      line.append(
+        el('b', { text: scope.legacyScopeId }),
+        el('span', { text: ` · ${String(scope.entryCount)} 条` }),
+        el('div', { className: 'muted small', text: bound === undefined ? '尚未关联' : bound.workspaceHash === wsId ? '已关联当前工作区' : `已关联其他工作区（${bound.workspaceHash.slice(0, 8)}…）` }),
+      );
+      if (wsId !== undefined) {
+        if (bound === undefined) {
+          line.append(
+            el('button', {
+              className: 'btn',
+              text: '关联当前工作区',
+              onClick: () => {
+                void apiWrite('POST', `/api/workspaces/${encodeURIComponent(wsId)}/knowledge-scope`, {
+                  legacyScopeId: scope.legacyScopeId,
+                  revision: 0,
+                }).then(refreshBootstrap).catch((error: unknown) => {
+                  state.warnings.push(error instanceof Error ? error.message : '关联失败');
+                  renderBanner();
+                });
+              },
+            }),
+          );
+        } else if (bound.workspaceHash === wsId) {
+          line.append(
+            el('button', {
+              className: 'btn',
+              text: '解除关联',
+              onClick: () => {
+                void apiWrite('DELETE', `/api/workspaces/${encodeURIComponent(wsId)}/knowledge-scope`, {
+                  legacyScopeId: scope.legacyScopeId,
+                  revision: bound.revision,
+                }).then(refreshBootstrap).catch((error: unknown) => {
+                  state.warnings.push(error instanceof Error ? error.message : '解除失败');
+                  renderBanner();
+                });
+              },
+            }),
+          );
+        }
+      }
+      panel.append(line);
+    }
+    return panel;
+  });
+
+  drawer.append(
+    el('div', { className: 'drawer-head' }, el('b', { text: '配置' }), el('button', { className: 'icon-btn', text: '×', onClick: () => drawer.classList.remove('open') })),
+    tabBar,
+    panels,
+  );
+  // 问题列表
+  if (config.issues.length > 0) {
+    drawer.append(
+      el(
+        'div',
+        { className: 'config-issues' },
+        el('h4', { text: '配置问题' }),
+        ...config.issues.map((issue) => el('div', { className: 'muted small', text: `${issue.key}：${issue.reason}` })),
+      ),
+    );
+  }
+}
+
+async function saveConfig(method: string, path: string, body: Record<string, unknown>): Promise<void> {
+  try {
+    await apiWrite(method, path, body);
+    await refreshBootstrap();
+    state.warnings.push('配置已保存（新会话生效）');
+    renderBanner();
+  } catch (error) {
+    const message = error instanceof ApiError ? error.message : '保存失败';
+    state.warnings.push(message);
+    renderBanner();
+  }
+}
+
+function openWorkspacePicker(): void {
+  const drawer = document.getElementById('drawer');
+  if (drawer === null) return;
+  clear(drawer);
+  drawer.classList.add('open');
+  let currentPath: string | undefined;
+  const pathLabel = el('div', { className: 'muted small', text: '…' });
+  const list = el('div', { className: 'ws-list' });
+  const load = async (target?: string): Promise<void> => {
+    try {
+      const result = await apiGet<{ path: string; parent: string | null; entries: Array<{ name: string; path: string }>; truncated: boolean }>(
+        `/api/fs/list${target === undefined ? '' : `?path=${encodeURIComponent(target)}`}`,
+      );
+      currentPath = result.path;
+      pathLabel.textContent = result.path;
+      clear(list);
+      if (result.parent !== null) {
+        list.append(el('button', { className: 'ws-head', text: '..', onClick: () => void load(result.parent ?? undefined) }));
+      }
+      for (const entry of result.entries) {
+        list.append(el('button', { className: 'ws-head', text: entry.name, onClick: () => void load(entry.path) }));
+      }
+      if (result.truncated) list.append(el('div', { className: 'muted small', text: '目录项过多，已截断显示' }));
+    } catch {
+      pathLabel.textContent = '目录不可读';
+    }
+  };
+  drawer.append(
+    el(
+      'div',
+      { className: 'drawer-head' },
+      el('b', { text: '添加工作区' }),
+      el('button', { className: 'icon-btn', text: '×', onClick: () => drawer.classList.remove('open') }),
+    ),
+    pathLabel,
+    el('div', { className: 'modal-actions' }, el('button', { className: 'btn primary', text: '选择当前目录', onClick: () => {
+      if (currentPath === undefined) return;
+      void apiWrite('POST', '/api/workspaces', { path: currentPath }).then(async () => {
+        await refreshBootstrap();
+        drawer.classList.remove('open');
+      }).catch((error: unknown) => {
+        state.warnings.push(error instanceof Error ? error.message : '注册失败');
+        renderBanner();
+      });
+    } })),
+    list,
+  );
+  void load(undefined);
+}
+
+// ---------------------------------------------------------------------------
+// 启动
+// ---------------------------------------------------------------------------
+
+function mountShell(): void {
+  const app = document.getElementById('app');
+  if (app === null) return;
+  clear(app);
+  app.append(
+    el('div', { className: 'app' },
+      el('aside', { className: 'sidebar', id: 'sidebar' }),
+      el('main', { className: 'main' },
+        el('header', { className: 'chat-header', id: 'chat-header' }),
+        el('div', { className: 'banner-host', id: 'banner' }),
+        el('div', { className: 'thread', id: 'thread' }),
+        el('footer', { className: 'composer', id: 'composer' }),
+      ),
+      el('div', { className: 'drawer', id: 'drawer' }),
+      el('div', { className: 'dialog-layer', id: 'dialog-layer' }),
+    ),
+  );
+}
+
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape') {
+    // Esc 只隐藏模态与关闭抽屉，不发送响应、不结束 pending。
+    let changed = false;
+    for (const dialog of state.dialogs.values()) {
+      if (!dialog.hidden) {
+        dialog.hidden = true;
+        changed = true;
+      }
+    }
+    if (changed) renderDialogs();
+    document.getElementById('drawer')?.classList.remove('open');
+  }
+});
+
+async function main(): Promise<void> {
+  mountShell();
+  if (authToken === undefined) {
+    showAuthError();
+    return;
+  }
+  try {
+    await refreshBootstrap();
+  } catch {
+    showAuthError();
+    return;
+  }
+  await connectEvents();
+  // 自动选择最近会话。
+  const first = state.bootstrap?.workspaces[0];
+  if (first !== undefined) {
+    state.selectedWorkspaceId ??= first.id;
+    if (first.sessions.length > 0 && state.selectedSessionId === undefined) {
+      void selectSession(first.id, first.sessions[0]!.sessionId);
+    }
+    renderAll();
+  }
+}
+
+void main();

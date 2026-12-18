@@ -23,6 +23,7 @@ import { isNewer } from '../update/check.js';
 import { installCommand, resolveLatest, runUpdate } from '../update/command.js';
 import { createTerminalIo, runJumpServerWizard, runProviderWizard } from './wizard.js';
 import { BUILD_COMMIT, PACKAGE_NAME, VERSION } from '../version.js';
+import { runWebCommand } from './web-command.js';
 
 /** 退出码约定（与 Spec 6.5 一致）。 */
 const EXIT_OK = 0;
@@ -41,6 +42,8 @@ const HELP_TEXT = `Finch ${VERSION} — 只读故障诊断 CLI
   finch update [--yes]  升级到最新版本
   finch provider        配置模型 provider（交互式）
   finch jumpserver      配置堡垒机账号与认证（交互式）
+  finch web [--port 8317] [--no-open]  启动本地 Web 界面（前台）
+  finch web start|stop|status|open     本地 daemon 生命周期
   finch --version       显示版本
   finch --help          显示帮助
 
@@ -156,6 +159,10 @@ export async function run(argv: readonly string[]): Promise<number> {
 
   if (command === 'update') {
     return runUpdateCommand(rest);
+  }
+
+  if (command === 'web') {
+    return runWebCommand(rest);
   }
 
   if (command === '-c' || command === '-r') {

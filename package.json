@@ -13,13 +13,14 @@
   },
   "files": [
     "dist/src/",
+    "dist/web/",
     "assets/",
     "templates/",
     "README.md"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.json",
-    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "build": "tsc -p tsconfig.json && tsc -p tsconfig.web.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p tsconfig.web.json --noEmit",
     "test": "npm run build && node --test \"dist/tests/**/*.test.js\"",
     "pack:check": "npm run build && npm pack --dry-run --json",
     "dev": "npm run build && node dist/src/cli/main.js",

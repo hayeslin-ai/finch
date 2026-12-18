@@ -93,7 +93,7 @@ test('打包只包含运行产物与模板，不含测试与私密配置', async
   const pkg = JSON.parse(await readFile(path.join(repositoryRoot, 'package.json'), 'utf8')) as {
     files: string[];
   };
-  assert.deepEqual(pkg.files, ['dist/src/', 'assets/', 'templates/', 'README.md']);
+  assert.deepEqual(pkg.files, ['dist/src/', 'dist/web/', 'assets/', 'templates/', 'README.md']);
 
   for (const forbidden of ['dist/tests/', '.env', 'docs/models.json']) {
     assert.ok(!pkg.files.includes(forbidden), `files 白名单不得包含 ${forbidden}`);

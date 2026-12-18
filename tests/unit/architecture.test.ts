@@ -110,3 +110,49 @@ test('Pi SDK 只允许出现在 Agent 适配层与组装根', async () => {
     );
   }
 });
+
+test('Web 层不导入 Pi SDK；client 不导入 node: 或服务端模块', async () => {
+  const webFiles = await collectSourceFiles(path.join(sourceRoot, 'web'));
+  assert.ok(webFiles.length > 0, 'Web 目录必须存在');
+  for (const file of webFiles) {
+    const text = await readFile(file, 'utf8');
+    const relative = path.relative(repositoryRoot, file).split(path.sep).join('/');
+    assert.ok(!text.includes('@earendil-works/'), `${relative} 不得导入 Pi SDK（应经 src/app/web-types.js 再导出）`);
+    if (relative.startsWith('src/web/client/')) {
+      assert.ok(!/from\s+['"]node:/.test(text), `${relative} 不得导入 node: 模块`);
+      for (const target of extractRelativeImports(text)) {
+        assert.ok(
+          !target.includes('/web/') || target.includes('../shared/') || target.startsWith('./'),
+          `${relative} 客户端只能依赖 client/shared：${target}`,
+        );
+      }
+    }
+    if (relative.startsWith('src/web/shared/')) {
+      assert.ok(!/from\s+['"]node:/.test(text), `${relative} 不得导入 node: 模块（两端共用）`);
+    }
+  }
+});
+
+test('核心、配置与 Agent 层不反向依赖 web 层', async () => {
+  for (const dir of ['core', 'config', 'agent']) {
+    const files = await collectSourceFiles(path.join(sourceRoot, dir));
+    for (const file of files) {
+      const text = await readFile(file, 'utf8');
+      for (const target of extractRelativeImports(text)) {
+        assert.ok(
+          !target.includes('/web/') && !target.includes('../web/'),
+          `${path.relative(repositoryRoot, file)} 不得依赖 web 层：${target}`,
+        );
+      }
+    }
+  }
+});
+
+test('web 目录不反向导入 cli 层之外的适配器越权（仅允许既有权衡）', async () => {
+  // src/web 可依赖 src/app（组装根）与核心/配置/知识端口，但不得导入 tests 或 SDK 内部实现路径。
+  const files = await collectSourceFiles(path.join(sourceRoot, 'web'));
+  for (const file of files) {
+    const text = await readFile(file, 'utf8');
+    assert.ok(!text.includes('pi-coding-agent/dist/'), '不得依赖 SDK 内部实现路径');
+  }
+});
