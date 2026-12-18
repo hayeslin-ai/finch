@@ -11,6 +11,7 @@
  */
 import { renderMarkdown } from '../shared/markdown.js';
 import {
+  decideCredentialDraft,
   matchFileMention,
   matchSlashCommands,
   SLASH_COMMAND_CANDIDATES,
@@ -1633,8 +1634,14 @@ function openConfig(): void {
     const modelNameInput = el('input', { type: 'text', placeholder: '模型显示名', 'aria-label': '模型显示名' }) as HTMLInputElement;
     fields['modelName'] = modelNameInput;
     const modeSelect = el('select', {}) as HTMLSelectElement;
-    for (const mode of ['', 'keep', 'reference', 'literal']) {
-      modeSelect.append(el('option', { value: mode, text: mode === '' ? '自动推导（默认）' : mode }));
+    const MODE_LABELS: ReadonlyArray<readonly [string, string]> = [
+      ['', '自动推导（默认）'],
+      ['keep', 'keep（保留原凭证，不改 apiKey）'],
+      ['reference', 'reference（模型写 $变量引用，密钥写入 .env）'],
+      ['literal', 'literal（密钥字面量写入 models.json）'],
+    ];
+    for (const [mode, label] of MODE_LABELS) {
+      modeSelect.append(el('option', { value: mode, text: label }));
     }
     form.append(
       el(
@@ -1777,7 +1784,17 @@ function openConfig(): void {
       if (selectedProvider !== '' && providerDraft['providerId'] === undefined) {
         providerDraft['providerId'] = selectedProvider;
       }
-      if (modeSelect.value !== '') providerDraft['credentialMode'] = modeSelect.value;
+      // 根据表单填写自动推导凭证模式（填了新密钥或改了变量名时不再报 credential_mode_required）。
+      const providerId = typeof providerDraft['providerId'] === 'string' ? providerDraft['providerId'] : '';
+      const existingProvider = config.providers.find((item) => item.providerId === providerId);
+      const decision = decideCredentialDraft({
+        explicitMode: modeSelect.value as '' | 'keep' | 'reference' | 'literal',
+        credentialValue: credentialValueInput.value,
+        credentialVar: credentialVarInput.value,
+        existing: existingProvider === undefined ? undefined : existingProvider.credential,
+      });
+      if (decision.credentialMode !== undefined) providerDraft['credentialMode'] = decision.credentialMode;
+      if (decision.confirmCredentialVarChange === true) providerDraft['confirmCredentialVarChange'] = true;
       return providerDraft;
     };
 

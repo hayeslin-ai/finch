@@ -473,7 +473,7 @@ export function statusOfErrorCode(code: ApiErrorCode): number {
 export const ERROR_MESSAGES: Readonly<Record<ApiErrorCode, string>> = {
   invalid_request: '请求参数不合法',
   unsupported_command: '该命令请在 CLI 中使用',
-  credential_mode_required: '提交凭证变更时必须显式指定 credentialMode',
+  credential_mode_required: '检测到凭证变更：请在“更多选项 → 凭证模式”中选择 keep / reference / literal 后重试',
   unauthorized: '未认证',
   origin_denied: '请求来源不被允许',
   host_denied: '请求主机不被允许',
@@ -527,4 +527,54 @@ export function matchFileMention(input: string): { readonly query: string; reado
   const currentLine = before.slice(before.lastIndexOf('\n') + 1);
   if (currentLine.trimStart().startsWith('```')) return undefined;
   return { query: match[2] ?? '', start };
+}
+
+/** 已有 provider 的凭证状态（来自 bootstrap 的安全配置视图）。 */
+export interface ExistingProviderCredential {
+  readonly kind: 'literal' | 'reference' | 'missing';
+  readonly variable?: string;
+}
+
+/**
+ * 客户端根据表单内容推导凭证保存方式（与 D8 的凭证联合类型对齐）。
+ *
+ * WHY：用户填写“密钥”或修改“凭证变量名”时，服务端要求显式 credentialMode，
+ * 否则会返回 credential_mode_required 让用户困惑。这里根据表单实际填写情况
+ * 自动给出明确模式；用户未改动凭证时省略模式，由服务端对已有 provider 推导 keep、
+ * 对新建 provider 推导 reference。
+ *
+ * 规则：
+ * - 显式选择（keep/reference/literal）优先；
+ * - 填了新密钥：有凭证变量名 → reference（写 $VAR + .env 新值）；否则 literal（仅写 models.json）；
+ * - 未填密钥但改了凭证变量名 → reference（并显式确认更换变量）；
+ * - 均未变化 → 省略。
+ */
+export function decideCredentialDraft(input: {
+  readonly explicitMode: '' | 'keep' | 'reference' | 'literal';
+  readonly credentialValue: string;
+  readonly credentialVar: string;
+  readonly existing: ExistingProviderCredential | undefined;
+}): { readonly credentialMode?: 'keep' | 'reference' | 'literal'; readonly confirmCredentialVarChange?: boolean } {
+  if (input.explicitMode !== '') {
+    return { credentialMode: input.explicitMode };
+  }
+  const value = input.credentialValue;
+  const variable = input.credentialVar.trim();
+  const existingRef = input.existing?.kind === 'reference' ? input.existing.variable : undefined;
+  if (value !== '') {
+    if (variable !== '') {
+      return {
+        credentialMode: 'reference',
+        ...(existingRef !== undefined && existingRef !== variable ? { confirmCredentialVarChange: true } : {}),
+      };
+    }
+    return { credentialMode: 'literal' };
+  }
+  if (variable !== '' && variable !== existingRef) {
+    return {
+      credentialMode: 'reference',
+      ...(existingRef !== undefined ? { confirmCredentialVarChange: true } : {}),
+    };
+  }
+  return {};
 }
