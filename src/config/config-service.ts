@@ -80,7 +80,12 @@ export interface ConfigView {
       | { readonly kind: 'literal'; readonly configured: boolean }
       | { readonly kind: 'reference'; readonly variable: string; readonly configured: boolean }
       | { readonly kind: 'missing' };
-    readonly models: ReadonlyArray<{ readonly id: string; readonly name?: string }>;
+    readonly models: ReadonlyArray<{
+      readonly id: string;
+      readonly name?: string;
+      readonly contextWindow?: number;
+      readonly maxTokens?: number;
+    }>;
   }>;
   readonly candidates: ReadonlyArray<{ readonly provider: string; readonly modelId: string }>;
   readonly issues: ReadonlyArray<{ readonly key: string; readonly reason: string }>;
@@ -148,6 +153,8 @@ export function buildConfigView(snapshot: ConfigSnapshot): ConfigView {
             .map((item) => ({
               id: item['id'] as string,
               ...(typeof item['name'] === 'string' ? { name: item['name'] } : {}),
+              ...(typeof item['contextWindow'] === 'number' ? { contextWindow: item['contextWindow'] } : {}),
+              ...(typeof item['maxTokens'] === 'number' ? { maxTokens: item['maxTokens'] } : {}),
             }))
         : [];
       providers.push({

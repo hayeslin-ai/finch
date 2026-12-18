@@ -65,6 +65,27 @@ test('安全视图不返回任何密钥明文，只返回 configured 或变量�
   }
 });
 
+test('安全视图包含 models.json 中每个模型的 contextWindow/maxTokens（供界面回填编辑）', async () => {
+  const f = await fixture({
+    providers: {
+      mine: {
+        baseUrl: 'https://gw.example/v1',
+        api: 'openai-responses',
+        apiKey: 'literal-key',
+        models: [{ id: 'm1', name: 'M1', contextWindow: 128000, maxTokens: 16384 }],
+      },
+    },
+  });
+  try {
+    const view = buildConfigView(f.snapshot);
+    assert.deepEqual(view.providers[0]?.models, [
+      { id: 'm1', name: 'M1', contextWindow: 128000, maxTokens: 16384 },
+    ]);
+  } finally {
+    await f.cleanup();
+  }
+});
+
 test('更新已有字面量 provider 且省略模式：默认 keep，保留 apiKey 与 headers', async () => {
   const f = await fixture(LITERAL_MODELS);
   try {

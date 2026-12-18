@@ -88,7 +88,7 @@ interface BootstrapResponse {
       baseUrl: string;
       api: string;
       credential: { kind: 'literal'; configured: boolean } | { kind: 'reference'; variable: string; configured: boolean } | { kind: 'missing' };
-      models: Array<{ id: string; name?: string }>;
+      models: Array<{ id: string; name?: string; contextWindow?: number; maxTokens?: number }>;
     }>;
     candidates: Array<{ provider: string; modelId: string }>;
     issues: Array<{ key: string; reason: string }>;
@@ -1120,10 +1120,13 @@ function openConfig(): void {
     }
   };
 
-  // 模型面板
+  // 模型面板：数据直接来自本地 models.json（经 /api/bootstrap 的配置快照视图）。
   makeTab('模型', () => {
     const panel = el('div', { className: 'panel' });
-    panel.append(el('h3', { text: '当前模型 provider' }));
+    panel.append(el('h3', { text: '模型配置（models.json）' }));
+    if (config.providers.length === 0) {
+      panel.append(el('div', { className: 'muted small', text: 'models.json 中尚无 provider。填写下方表单新增。' }));
+    }
     for (const provider of config.providers) {
       const cred =
         provider.credential.kind === 'reference'
@@ -1131,6 +1134,14 @@ function openConfig(): void {
           : provider.credential.kind === 'literal'
             ? '字面量已配置'
             : '未配置';
+      const modelLines = provider.models
+        .map((model) => {
+          const parts = [`${model.id}${model.name && model.name !== model.id ? `（${model.name}）` : ''}`];
+          if (model.contextWindow !== undefined) parts.push(`context ${String(model.contextWindow)}`);
+          if (model.maxTokens !== undefined) parts.push(`maxTokens ${String(model.maxTokens)}`);
+          return parts.join(' · ');
+        })
+        .join('；');
       panel.append(
         el(
           'div',
@@ -1138,21 +1149,28 @@ function openConfig(): void {
           el('b', { text: provider.providerId }),
           el('span', { text: ` · ${provider.api} · ${provider.baseUrl}` }),
           el('div', { className: 'muted small', text: `凭证：${cred}` }),
+          provider.models.length > 0
+            ? el('div', { className: 'muted small', text: `模型：${modelLines}` })
+            : el('div', { className: 'muted small', text: '模型：无' }),
         ),
       );
     }
+
     const form = el('div', { className: 'config-form' });
     const fields: Record<string, HTMLInputElement> = {};
-    for (const [key, label, placeholder] of [
-      ['providerId', 'provider 名称', 'myprovider'],
-      ['baseUrl', 'baseUrl', 'https://…/v1'],
-      ['api', 'api 协议', 'openai-responses'],
-      ['modelId', '模型 ID', 'group/model'],
-      ['modelName', '模型显示名', ''],
-      ['credentialVar', '凭证变量名（reference 模式）', 'MODEL_API_KEY'],
-      ['credentialValue', '凭证值（literal 模式或写入 .env）', ''],
-    ] as const) {
-      const input = el('input', { type: 'password', placeholder: placeholder || label, 'aria-label': label });
+    const fieldDefs: ReadonlyArray<readonly [string, string, string, 'text' | 'password' | 'number']> = [
+      ['providerId', 'provider 名称', 'myprovider', 'text'],
+      ['baseUrl', 'baseUrl', 'https://…/v1', 'text'],
+      ['api', 'api 协议', 'openai-responses', 'text'],
+      ['modelId', '模型 ID', 'group/model', 'text'],
+      ['modelName', '模型显示名', '模型显示名', 'text'],
+      ['contextWindow', '上下文窗口（可选）', '128000', 'number'],
+      ['maxTokens', '单次输出上限（可选）', '16384', 'number'],
+      ['credentialVar', '凭证变量名（reference 模式）', 'MODEL_API_KEY', 'text'],
+      ['credentialValue', '凭证值（literal 模式或写入 .env）', '凭证值', 'password'],
+    ];
+    for (const [key, label, placeholder, type] of fieldDefs) {
+      const input = el('input', { type, placeholder, 'aria-label': label });
       fields[key] = input;
       form.append(el('label', { className: 'field' }, el('span', { text: label }), input));
     }
@@ -1161,6 +1179,57 @@ function openConfig(): void {
       modeSelect.append(el('option', { value: mode, text: mode === '' ? '自动推导（默认）' : mode }));
     }
     form.append(el('label', { className: 'field' }, el('span', { text: 'credentialMode' }), modeSelect));
+
+    // 从 models.json 已有条目选择并回填编辑；也可选“新建 provider”留空。
+    const providerSelect = el('select', {});
+    providerSelect.append(el('option', { value: '', text: '新建 provider' }));
+    for (const provider of config.providers) {
+      providerSelect.append(el('option', { value: provider.providerId, text: provider.providerId }));
+    }
+    const modelSelect = el('select', {});
+    const fillFromProvider = (providerId: string): void => {
+      const provider = config.providers.find((item) => item.providerId === providerId);
+      clear(modelSelect);
+      for (const [key, input] of Object.entries(fields)) {
+        input.value = '';
+      }
+      if (provider === undefined) {
+        modelSelect.append(el('option', { value: '', text: '（新模型）' }));
+        modelSelect.disabled = true;
+        return;
+      }
+      fields['providerId']!.value = provider.providerId;
+      fields['baseUrl']!.value = provider.baseUrl;
+      fields['api']!.value = provider.api;
+      if (provider.credential.kind === 'reference') {
+        fields['credentialVar']!.value = provider.credential.variable;
+      }
+      modelSelect.disabled = provider.models.length === 0;
+      if (provider.models.length === 0) {
+        modelSelect.append(el('option', { value: '', text: '（无模型）' }));
+        return;
+      }
+      for (const model of provider.models) {
+        modelSelect.append(el('option', { value: model.id, text: model.id }));
+      }
+      fillFromModel(provider.providerId, provider.models[0]!.id);
+    };
+    const fillFromModel = (providerId: string, modelId: string): void => {
+      const provider = config.providers.find((item) => item.providerId === providerId);
+      const model = provider?.models.find((item) => item.id === modelId);
+      if (model === undefined) return;
+      fields['modelId']!.value = model.id;
+      fields['modelName']!.value = model.name ?? '';
+      fields['contextWindow']!.value = model.contextWindow === undefined ? '' : String(model.contextWindow);
+      fields['maxTokens']!.value = model.maxTokens === undefined ? '' : String(model.maxTokens);
+    };
+    providerSelect.addEventListener('change', () => fillFromProvider(providerSelect.value));
+    modelSelect.addEventListener('change', () => fillFromModel(providerSelect.value, modelSelect.value));
+
+    form.prepend(
+      el('label', { className: 'field' }, el('span', { text: '选择已有 provider（来自 models.json）' }), providerSelect),
+      el('label', { className: 'field' }, el('span', { text: '选择模型' }), modelSelect),
+    );
     form.append(
       el('button', {
         className: 'btn primary',
@@ -1171,14 +1240,21 @@ function openConfig(): void {
             if (input.value !== '') providerDraft[key] = input.value;
           }
           if (modeSelect.value !== '') providerDraft['credentialMode'] = modeSelect.value;
-          void saveConfig(
-            'PUT',
-            '/api/config/provider',
-            { revision: config.revision, providerDraft },
-          );
+          void saveConfig('PUT', '/api/config/provider', {
+            revision: config.revision,
+            providerDraft,
+          });
         },
       }),
     );
+    // 打开时默认回填第一个 provider 的模型信息（models.json 有内容时）。
+    if (config.providers.length > 0) {
+      const firstId = config.providers[0]!.providerId;
+      providerSelect.value = firstId;
+      fillFromProvider(firstId);
+    } else {
+      fillFromProvider('');
+    }
     panel.append(form);
     return panel;
   });
