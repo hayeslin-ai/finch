@@ -519,6 +519,20 @@ export class WebRoutes {
     await this.refreshSessionIndex();
     const lookup = await this.lookupSession(sessionId);
 
+    await this.ensureRuntime(sessionId);
+    const entry = this.deps.runtimeManager.getRuntime(sessionId);
+    if (entry === undefined) throw new ApiError('send_failed', { requestId });
+
+    // 与 CLI 扩展的 user_bash 钩子一致：`!`/`!!` 本地 Shell 一律禁止，不启动模型轮次；
+    // 以宿主提示写入转录并返回 handled（不删除用户操作、不消耗预算）。
+    if (text.trimStart().startsWith('!')) {
+      if (this.deps.runtimeManager.isSessionBusy(sessionId)) {
+        throw new ApiError('session_busy', { sessionId });
+      }
+      const result = await this.deps.runtimeManager.rejectShellCommand(entry, requestId);
+      return { status: result.status, body: result.body };
+    }
+
     const commandName = RuntimeManager_commandNameOf(text);
     if (commandName !== undefined) {
       // 只允许白名单命令；其余内置命令 400 unsupported_command（服务端强制）。
@@ -526,10 +540,6 @@ export class WebRoutes {
         throw new ApiError('unsupported_command');
       }
     }
-
-    await this.ensureRuntime(sessionId);
-    const entry = this.deps.runtimeManager.getRuntime(sessionId);
-    if (entry === undefined) throw new ApiError('send_failed', { requestId });
 
     if (commandName !== undefined) {
       // handled 命令：无普通用户条目；共用请求账本。

@@ -177,6 +177,24 @@ function newKey(): string {
   return `${Date.now()}.${random}`;
 }
 
+/** 从收集到的 SSE 文本帧解析出 JSON 事件。 */
+function parseSseEvents(raw: string): Array<Record<string, unknown>> {
+  const events: Array<Record<string, unknown>> = [];
+  for (const frame of raw.split('\n\n')) {
+    const dataLines = frame
+      .split('\n')
+      .filter((line) => line.startsWith('data:'))
+      .map((line) => line.slice(5).trimStart());
+    if (dataLines.length === 0) continue;
+    try {
+      events.push(JSON.parse(dataLines.join('\n')) as Record<string, unknown>);
+    } catch {
+      // 半截帧忽略。
+    }
+  }
+  return events;
+}
+
 function makeClient(host: WebHost): TestClient {
   const base = `http://127.0.0.1:${String(host.port)}`;
   const auth = { Authorization: `Bearer ${host.token}` };
@@ -371,7 +389,7 @@ test('消息受理：202、流式安全前缀、最终脱敏、工具宿主执�
     await new Promise((resolve) => setTimeout(resolve, 500));
 
     const transcript = (await (await client.get(`/api/sessions/${sessionId}/transcript`)).json()) as {
-      entries: Array<{ type: string; status: string; content: string; summary?: string; toolName?: string }>;
+      entries: Array<{ type: string; status: string; content: string; summary?: string; toolName?: string; blockId: string }>;
       meta: { title: string; status: string; budget: { consumedMs: number } };
       lastSeq: number;
     };
@@ -407,6 +425,18 @@ test('消息受理：202、流式安全前缀、最终脱敏、工具宿主执�
       assert.ok(!joined.includes(secret), `SSE 帧泄漏了敏感前缀 "${secret}"`);
     }
     assert.ok(joined.includes('event: entry.patch'), '应发送过流式安全前缀 patch');
+    // 用户条目的 pending 投影必须收敛为持久 final 事件（不再停留在“受理中…”）。
+    const events = parseSseEvents(joined);
+    const userFinal = events.find(
+      (event) =>
+        event['type'] === 'entry.final' &&
+        typeof event['entry'] === 'object' &&
+        event['entry'] !== null &&
+        (event['entry'] as { type?: string }).type === 'user',
+    );
+    assert.ok(userFinal !== undefined, '必须发送 user 条目的 entry.final 事件');
+    const userBlockId = (userFinal!['entry'] as { blockId?: string }).blockId;
+    assert.equal(userBlockId, transcript.entries.find((entry) => entry.type === 'user')?.blockId);
   } finally {
     await host.shutdown('test');
     await fixture.cleanup();
@@ -562,6 +592,58 @@ test('abort 只停止目标 turn；旧目标重试不影响随后新 turn', asyn
     assert.equal(unknownClose.status, 200);
     assert.equal(((await unknownClose.json()) as { stopped: boolean }).stopped, false);
     await new Promise((resolve) => setTimeout(resolve, 300));
+  } finally {
+    await host.shutdown('test');
+    await fixture.cleanup();
+  }
+});
+
+
+test('!pwd 本地 Shell 命令被禁止：handled 提示、不启动模型轮次、不消耗预算', async () => {
+  const fixture = await createFixture();
+  const workers: FakeWorker[] = [];
+  const host = await startWebHost({
+    paths: fixture.paths,
+    port: 0,
+    bootCwd: fixture.repo,
+    log: () => undefined,
+    spawnWorker: () => {
+      const worker = new FakeWorker();
+      workers.push(worker);
+      return worker;
+    },
+  });
+  try {
+    const client = makeClient(host);
+    const bootstrap = (await (await client.get('/api/bootstrap')).json()) as { workspaces: Array<{ id: string }> };
+    const workspaceId = bootstrap.workspaces[0]!.id;
+    const created = (await (await client.write('POST', `/api/workspaces/${workspaceId}/sessions`, {})).json()) as {
+      session: { sessionId: string };
+    };
+    const sessionId = created.session.sessionId;
+    await client.write('POST', `/api/sessions/${sessionId}/open`, {});
+    const sent = await client.write('POST', `/api/sessions/${sessionId}/message`, { text: '!pwd' });
+    assert.equal(sent.status, 200);
+    const body = (await sent.json()) as { disposition: string; requestId: string };
+    assert.equal(body.disposition, 'handled');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    const transcript = (await (await client.get(`/api/sessions/${sessionId}/transcript`)).json()) as {
+      entries: Array<{ type: string; content: string; status: string }>;
+      meta: { budget: { consumedMs: number }; title: string };
+    };
+    assert.equal(transcript.entries.some((entry) => entry.type === 'user'), false, '禁止的命令不产生用户转录条目');
+    assert.equal(transcript.entries.some((entry) => entry.type === 'assistant'), false);
+    const notice = transcript.entries.find((entry) => entry.type === 'notice');
+    assert.ok(notice !== undefined && notice.content.includes('禁止执行本地 Shell'));
+    assert.equal(transcript.meta.budget.consumedMs, 0, '禁止的命令不消耗预算');
+    assert.ok(
+      !workers[0]!.sent.some((frame) => frame.type === 'prompt'),
+      '禁止的命令不得启动 SDK 模型轮次',
+    );
+    // `!!` 同样禁止。
+    const doubleBang = await client.write('POST', `/api/sessions/${sessionId}/message`, { text: '!! ls' });
+    assert.equal(doubleBang.status, 200);
+    assert.equal(((await doubleBang.json()) as { disposition: string }).disposition, 'handled');
   } finally {
     await host.shutdown('test');
     await fixture.cleanup();

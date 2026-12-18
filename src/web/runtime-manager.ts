@@ -117,6 +117,8 @@ interface ActiveTurn {
   reject: (error: Error) => void;
   /** 释放全局 SDK turn 名额（只生效一次）。 */
   releaseSlot: () => void;
+  /** 用户条目是否已发送 durable final 事件（pending → final 只发生一次）。 */
+  userFinalized: boolean;
 }
 
 interface PendingDialog {
@@ -1274,6 +1276,7 @@ export class RuntimeManager {
       accept: accepted.resolve,
       reject: accepted.reject,
       releaseSlot: reserved.release,
+      userFinalized: false,
     };
     // 同步占位：在首个 await 之前让第二个并发请求看到 session_busy。（前面已确认无 activeTurn。）
     entry.activeTurn = turn;
@@ -1352,6 +1355,7 @@ export class RuntimeManager {
         throw new ApiError('send_failed', { requestId: input.requestId });
       }
     } catch (error) {
+      this.emitUserFinal(entry, turn);
       if (entry.activeTurn === turn) {
         entry.activeTurn = undefined;
         entry.core.budget.pause();
@@ -1489,6 +1493,16 @@ export class RuntimeManager {
     }
   }
 
+  /** 与 CLI `user_bash` 钩子一致：Web 也禁止 `!`/`!!` 本地 Shell，不启动模型轮次。 */
+  async rejectShellCommand(entry: RuntimeEntry, requestId: string): Promise<{ status: number; body: unknown }> {
+    await this.appendNotice(
+      entry,
+      '本工具禁止执行本地 Shell。\n若需排查日志，请直接粘贴内容或使用 @文件；远程取证请使用 /remote。',
+      'warning',
+    );
+    return { status: 200, body: { disposition: 'handled', requestId } };
+  }
+
   private buildCommandContext(entry: RuntimeEntry): ExtensionContext {
     const base = entry.extensionContext;
     return {
@@ -1544,6 +1558,7 @@ export class RuntimeManager {
       accept: () => undefined,
       reject: () => undefined,
       releaseSlot: reserved.release,
+      userFinalized: false,
     };
     entry.activeTurn = turn;
     entry.state = 'starting';
@@ -1600,6 +1615,23 @@ export class RuntimeManager {
     return entry.core.remoteAccess.active;
   }
 
+  /**
+   * 把用户条目的 pending 投影收敛为持久 final 事件（D5 生命周期）。
+   *
+   * WHY：用户的输入在 SDK 启动前已持久保存，但客户端在 entry.append(pending) 后要等服务端
+   * 确认才停止显示“受理中…”。preflight started 或 turn 结算（含拒绝/失败）都必须发出
+   * entry.final，否则气泡永远停在受理中。
+   */
+  private emitUserFinal(entry: RuntimeEntry, turn: ActiveTurn): void {
+    if (turn.userFinalized || turn.userBlockId === undefined) return;
+    const persisted = [...entry.transcript].reverse().find(
+      (item) => item.blockId === turn.userBlockId && item.type === 'user',
+    );
+    if (persisted === undefined) return;
+    turn.userFinalized = true;
+    this.emit(entry, { type: 'entry.final', turnId: turn.turnId, entry: persisted });
+  }
+
   private async onWorkerFrame(entry: RuntimeEntry, frame: WorkerToHostFrame): Promise<void> {
     switch (frame.type) {
       case 'prompt-preflight': {
@@ -1621,9 +1653,11 @@ export class RuntimeManager {
             turn.reject(new ApiError('persistence_error', { requestId: turn.requestId }));
             return;
           }
+          this.emitUserFinal(entry, turn);
           turn.accept({ disposition: 'started', requestId: turn.requestId, turnId: turn.turnId });
         } else if (frame.disposition === 'handled') {
           // 不应出现的纯命令（宿主已拦截）；按 handled 收尾。
+          this.emitUserFinal(entry, turn);
           turn.accept({ disposition: 'started', requestId: turn.requestId, turnId: turn.turnId });
         }
         return;
@@ -2038,6 +2072,8 @@ export class RuntimeManager {
     if (entry.activeTurn !== turn) {
       return;
     }
+    // 即使 preflight 未到或被拒绝，用户条目的 pending 投影也必须收敛，不留在“受理中”。
+    this.emitUserFinal(entry, turn);
     if (turn.startingTimer !== undefined) clearTimeout(turn.startingTimer);
     entry.activeTurn = undefined;
     entry.sdkTurnActive = false;

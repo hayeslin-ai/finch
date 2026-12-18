@@ -713,17 +713,13 @@ function renderThread(): void {
   type Item = { kind: 'entry'; entry: TranscriptEntry } | { kind: 'live'; block: LiveBlock };
   const items: Item[] = [];
   for (const entry of [...state.entries.values()].sort((a, b) => a.seq - b.seq)) {
-    // 若对应 live 仍存在且未终态（user pending），先不渲染持久条目以保持顺序由 live 决定。
+    // live 投影存在时以它为准（pending user / streaming assistant），避免同一 blockId 重复渲染。
+    if (state.liveBlocks.has(entry.blockId)) continue;
     items.push({ kind: 'entry', entry });
   }
   for (const block of state.liveBlocks.values()) {
     if (block.status === 'streaming') {
-      if (block.type === 'user') {
-        // user pending：在最后展示（发起中）。
-        items.push({ kind: 'live', block });
-      } else {
-        items.push({ kind: 'live', block });
-      }
+      items.push({ kind: 'live', block });
     }
   }
   if (items.length === 0) {
