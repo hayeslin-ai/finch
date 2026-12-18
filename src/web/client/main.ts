@@ -11,9 +11,11 @@
  */
 import { renderMarkdown } from '../shared/markdown.js';
 import {
+  matchFileMention,
   matchSlashCommands,
   SLASH_COMMAND_CANDIDATES,
   utf8Bytes,
+  type FileCandidate,
   type DialogView,
   type LiveEntry,
   type ServerEvent,
@@ -956,15 +958,28 @@ function renderTool(
   return details;
 }
 
-/** 输入框与斜杠命令候选菜单（只创建一次，避免重渲染清空用户正在输入的内容）。 */
+/** 输入框候选菜单项（斜杠命令与 @ 文件共用同一菜单与键盘导航）。 */
+interface ComposerMenuItem {
+  readonly label: string;
+  readonly description: string;
+  readonly unsupported?: boolean;
+  readonly choose: () => void;
+}
+
+/** 输入框候选菜单（只创建一次，避免重渲染清空用户正在输入的内容）。 */
 interface ComposerElements {
   readonly root: HTMLElement;
   readonly textarea: HTMLTextAreaElement;
   readonly menu: HTMLElement;
   readonly send: HTMLButtonElement;
   menuOpen: boolean;
-  candidates: ReturnType<typeof matchSlashCommands>['candidates'];
+  items: ComposerMenuItem[];
   activeIndex: number;
+  /** @ 文件补全的请求序号与防抖计时器。 */
+  fileRequestSeq: number;
+  fileTimer: number | undefined;
+  /** 最近一次 @ 补全的 token 起点（用于替换）。 */
+  fileTokenStart: number;
 }
 
 let composerEls: ComposerElements | undefined;
@@ -973,7 +988,7 @@ function initComposer(): void {
   const composer = document.getElementById('composer');
   if (composer === null) return;
   clear(composer);
-  const menu = el('div', { className: 'cmd-menu', hidden: true, role: 'listbox', 'aria-label': '命令候选' });
+  const menu = el('div', { className: 'cmd-menu', hidden: true, role: 'listbox', 'aria-label': '候选' });
   const textarea = el('textarea', {
     id: 'composer-input',
     placeholder: '输入日志、@ 附件或 / 命令…',
@@ -993,39 +1008,37 @@ function initComposer(): void {
   const wrap = el('div', { className: 'composer-input-wrap' }, menu, textarea);
   composer.append(wrap, send);
 
-  textarea.addEventListener('input', () => updateCommandMenu());
+  textarea.addEventListener('input', () => updateComposerMenu());
   textarea.addEventListener('keydown', (event) => {
     const ke = event as KeyboardEvent;
     if (composerEls === undefined) return;
-    if (composerEls.menuOpen) {
+    if (composerEls.menuOpen && composerEls.items.length > 0) {
       if (ke.key === 'ArrowDown') {
         ke.preventDefault();
-        composerEls.activeIndex = (composerEls.activeIndex + 1) % composerEls.candidates.length;
+        composerEls.activeIndex = (composerEls.activeIndex + 1) % composerEls.items.length;
         renderCommandMenu();
         return;
       }
       if (ke.key === 'ArrowUp') {
         ke.preventDefault();
         composerEls.activeIndex =
-          (composerEls.activeIndex - 1 + composerEls.candidates.length) % composerEls.candidates.length;
+          (composerEls.activeIndex - 1 + composerEls.items.length) % composerEls.items.length;
         renderCommandMenu();
         return;
       }
       if (ke.key === 'Tab' || (ke.key === 'Enter' && !ke.shiftKey)) {
-        const chosen = composerEls.candidates[composerEls.activeIndex];
+        const chosen = composerEls.items[composerEls.activeIndex];
         if (chosen !== undefined) {
           ke.preventDefault();
-          // 先把候选命令名填入输入框（带尾随空格方便继续输入参数），关闭菜单；
-          // Enter 在候选菜单打开时只做补全，不直接发送。
-          insertCommand(chosen.name);
+          // 候选菜单打开时 Enter 只做补全，不直接发送。
+          chosen.choose();
           return;
         }
       }
       if (ke.key === 'Escape') {
         ke.preventDefault();
         ke.stopPropagation();
-        composerEls.menuOpen = false;
-        renderCommandMenu();
+        closeComposerMenu();
         return;
       }
     }
@@ -1035,7 +1048,18 @@ function initComposer(): void {
     }
   });
 
-  composerEls = { root: wrap, textarea, menu, send, menuOpen: false, candidates: [], activeIndex: 0 };
+  composerEls = {
+    root: wrap,
+    textarea,
+    menu,
+    send,
+    menuOpen: false,
+    items: [],
+    activeIndex: 0,
+    fileRequestSeq: 0,
+    fileTimer: undefined,
+    fileTokenStart: 0,
+  };
   renderComposer();
 }
 
@@ -1046,8 +1070,7 @@ function insertCommand(name: string): void {
   const trimmedStart = value.trimStart();
   const rest = trimmedStart.replace(/^\/[A-Za-z0-9_-]*/, '').trimStart();
   composerEls.textarea.value = rest === '' ? `/${name} ` : `/${name} ${rest}`;
-  composerEls.menuOpen = false;
-  renderCommandMenu();
+  closeComposerMenu();
   composerEls.textarea.focus();
   const length = composerEls.textarea.value.length;
   try {
@@ -1057,33 +1080,107 @@ function insertCommand(name: string): void {
   }
 }
 
-/** 根据输入框当前内容刷新候选列表（`/` 开头且尚未输入空格时列出）。 */
-function updateCommandMenu(): void {
+/** 把选中的文件路径填入当前 `@` token（替换 `@query` 为 `@相对路径 `）。 */
+function insertFileMention(relativePath: string): void {
   if (composerEls === undefined) return;
-  const { candidates } = matchSlashCommands(composerEls.textarea.value);
-  composerEls.candidates = candidates;
+  const value = composerEls.textarea.value;
+  const start = composerEls.fileTokenStart;
+  const before = value.slice(0, start);
+  composerEls.textarea.value = `${before}@${relativePath} `;
+  closeComposerMenu();
+  composerEls.textarea.focus();
+  const length = composerEls.textarea.value.length;
+  try {
+    composerEls.textarea.setSelectionRange(length, length);
+  } catch {
+    // 忽略。
+  }
+}
+
+function closeComposerMenu(): void {
+  if (composerEls === undefined) return;
+  composerEls.menuOpen = false;
+  composerEls.items = [];
   composerEls.activeIndex = 0;
-  composerEls.menuOpen = candidates.length > 0;
   renderCommandMenu();
+}
+
+/** 根据输入框当前内容刷新候选：优先 `/` 命令，其次末尾 `@` 文件引用补全。 */
+function updateComposerMenu(): void {
+  if (composerEls === undefined) return;
+  const value = composerEls.textarea.value;
+  const slash = matchSlashCommands(value);
+  if (slash.candidates.length > 0) {
+    composerEls.items = slash.candidates.map((candidate) => ({
+      label: candidate.usage,
+      description: candidate.description,
+      unsupported: !candidate.supported,
+      choose: () => insertCommand(candidate.name),
+    }));
+    composerEls.activeIndex = 0;
+    composerEls.menuOpen = true;
+    renderCommandMenu();
+    return;
+  }
+  const mention = matchFileMention(value);
+  if (mention === undefined || state.selectedSessionId === undefined || state.serverDown) {
+    if (composerEls.fileTimer !== undefined) clearTimeout(composerEls.fileTimer);
+    composerEls.fileTimer = undefined;
+    composerEls.fileRequestSeq += 1;
+    closeComposerMenu();
+    return;
+  }
+  // 防抖查询：@ 后的内容变化时重新拉取候选（只读接口，有界返回）。
+  const seq = ++composerEls.fileRequestSeq;
+  composerEls.fileTokenStart = mention.start;
+  if (composerEls.fileTimer !== undefined) clearTimeout(composerEls.fileTimer);
+  composerEls.fileTimer = window.setTimeout(() => {
+    void loadFileCandidates(mention.query, seq);
+  }, 120);
+}
+
+async function loadFileCandidates(query: string, seq: number): Promise<void> {
+  const sessionId = state.selectedSessionId;
+  if (sessionId === undefined || composerEls === undefined || seq !== composerEls.fileRequestSeq) return;
+  try {
+    const result = await apiGet<{ items: FileCandidate[]; truncated: boolean }>(
+      `/api/sessions/${encodeURIComponent(sessionId)}/files?query=${encodeURIComponent(query)}`,
+    );
+    if (composerEls === undefined || seq !== composerEls.fileRequestSeq) return;
+    composerEls.items = result.items.map((item) => ({
+      label: `@${item.path}`,
+      description: result.truncated ? '候选已截断（仅显示前 200 项，可继续输入缩小范围）' : '',
+      choose: () => insertFileMention(item.path),
+    }));
+    composerEls.activeIndex = 0;
+    composerEls.menuOpen = composerEls.items.length > 0;
+    renderCommandMenu();
+  } catch {
+    if (composerEls === undefined || seq !== composerEls.fileRequestSeq) return;
+    // 拉取失败（例如服务停止）：静默关闭候选菜单，不打断输入。
+    composerEls.items = [];
+    composerEls.menuOpen = false;
+    renderCommandMenu();
+  }
 }
 
 function renderCommandMenu(): void {
   if (composerEls === undefined) return;
-  const { menu, candidates, activeIndex, menuOpen } = composerEls;
+  const { menu, items, activeIndex, menuOpen } = composerEls;
   clear(menu);
-  menu.hidden = !menuOpen || candidates.length === 0;
+  menu.hidden = !menuOpen || items.length === 0;
   if (menu.hidden) return;
-  candidates.forEach((candidate, index) => {
-    const item = el(
+  items.forEach((item, index) => {
+    const node = el(
       'div',
       {
-        className: `cmd-item${index === activeIndex ? ' active' : ''}${candidate.supported ? '' : ' unsupported'}`,
+        className: `cmd-item${index === activeIndex ? ' active' : ''}${item.unsupported ? ' unsupported' : ''}`,
         role: 'option',
         'aria-selected': index === activeIndex ? 'true' : 'false',
         onMousedown: (event: Event) => {
           // mousedown 而非 click：避免 textarea 先失焦导致选择丢失。
           event.preventDefault();
-          insertCommand(candidate.name);
+          item.choose();
         },
         onMouseenter: () => {
           if (composerEls !== undefined && composerEls.activeIndex !== index) {
@@ -1092,10 +1189,10 @@ function renderCommandMenu(): void {
           }
         },
       },
-      el('span', { className: 'cmd-name', text: candidate.usage }),
-      el('span', { className: 'cmd-desc', text: candidate.description }),
+      el('span', { className: 'cmd-name', text: item.label }),
+      item.description === '' ? undefined : el('span', { className: 'cmd-desc', text: item.description }),
     );
-    menu.append(item);
+    menu.append(node);
   });
   const active = menu.children[activeIndex] as HTMLElement | undefined;
   active?.scrollIntoView({ block: 'nearest' });
@@ -1116,8 +1213,7 @@ function renderComposer(): void {
   composerEls.send.textContent = state.inputBusy ? '停止生成' : '发送';
   composerEls.send.disabled = disabled;
   if (disabled) {
-    composerEls.menuOpen = false;
-    renderCommandMenu();
+    closeComposerMenu();
   }
 }
 
@@ -1129,8 +1225,7 @@ function currentInputValue(): string {
 function clearInput(): void {
   if (composerEls !== undefined) {
     composerEls.textarea.value = '';
-    composerEls.menuOpen = false;
-    renderCommandMenu();
+    closeComposerMenu();
     return;
   }
   const input = document.getElementById('composer-input') as HTMLTextAreaElement | null;
@@ -1305,10 +1400,6 @@ async function sendMessage(): Promise<void> {
     }
   }
   clearInput();
-  if (composerEls !== undefined) {
-    composerEls.menuOpen = false;
-    renderCommandMenu();
-  }
   try {
     await apiWrite('POST', `/api/sessions/${encodeURIComponent(sessionId)}/message`, { text });
   } catch (error) {

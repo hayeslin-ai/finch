@@ -61,6 +61,7 @@ import {
   type WorkspaceRecord,
 } from './workspace-store.js';
 import { listDirectories, FsBrowseError } from './fs-browse.js';
+import { suggestWorkspaceFiles } from './file-suggest.js';
 import type { AppPaths } from '../config/paths.js';
 import { deriveScope } from '../config/load.js';
 
@@ -630,6 +631,15 @@ export class WebRoutes {
     }
     this.sessionWorkspace.delete(sessionId);
     return { status: 200, body: { deleted: sessionId } };
+  }
+
+  /** `@` 文件引用补全：仅返回当前会话所属工作区的有界相对路径候选（不读内容）。 */
+  async suggestFiles(sessionId: string, query: string): Promise<Record<string, unknown>> {
+    if (!isSafeId(sessionId)) throw new ApiError('not_found');
+    if (query.length > 256) throw new ApiError('invalid_request', { field: 'query' });
+    const lookup = await this.lookupSession(sessionId);
+    const result = await suggestWorkspaceFiles(lookup.workspacePath, query);
+    return { items: result.items, truncated: result.truncated };
   }
 
   async transcript(sessionId: string): Promise<Record<string, unknown>> {

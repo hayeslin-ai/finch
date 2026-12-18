@@ -507,3 +507,24 @@ export const ERROR_MESSAGES: Readonly<Record<ApiErrorCode, string>> = {
   request_ledger_full: '请求账本已满，暂不接受新的写入操作',
   transcript_limit: '会话转录已达上限',
 };
+
+/** `@` 本地文件候选。 */
+export interface FileCandidate {
+  readonly path: string;
+  readonly name: string;
+}
+
+/** 判断输入末尾是否处于 `@文件` 引用中（非代码围栏内、`@` 前为空白或开头）。 */
+export function matchFileMention(input: string): { readonly query: string; readonly start: number } | undefined {
+  const match = /(^|\s)@([^\s]*)$/.exec(input);
+  if (match === null) return undefined;
+  const prefixLength = match[1]?.length ?? 0;
+  const start = (match.index ?? 0) + prefixLength;
+  // 代码围栏内的 @ 不构成附件引用（与 parseUserInput 的围栏规则一致）。
+  const before = input.slice(0, start);
+  const fenceLines = before.split('\n').slice(0, -1).filter((line) => line.trimStart().startsWith('```'));
+  if (fenceLines.length % 2 === 1) return undefined;
+  const currentLine = before.slice(before.lastIndexOf('\n') + 1);
+  if (currentLine.trimStart().startsWith('```')) return undefined;
+  return { query: match[2] ?? '', start };
+}

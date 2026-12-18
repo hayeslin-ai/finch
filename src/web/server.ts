@@ -237,6 +237,18 @@ export async function createWebServer(options: WebServerOptions): Promise<WebSer
           sendJson(response, 200, options.routes.requestView(decodeURIComponent(requestView[1]!)));
           return;
         }
+        const files = /^\/api\/sessions\/([^/]+)\/files$/.exec(pathname);
+        if (files !== null) {
+          sendJson(
+            response,
+            200,
+            await options.routes.suggestFiles(
+              decodeURIComponent(files[1]!),
+              url.searchParams.get('query') ?? '',
+            ),
+          );
+          return;
+        }
         const transcript = /^\/api\/sessions\/([^/]+)\/transcript$/.exec(pathname);
         if (transcript !== null) {
           sendJson(response, 200, await options.routes.transcript(decodeURIComponent(transcript[1]!)));

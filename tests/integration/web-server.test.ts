@@ -649,3 +649,44 @@ test('!pwd 本地 Shell 命令被禁止：handled 提示、不启动模型轮次
     await fixture.cleanup();
   }
 });
+
+
+test('GET /api/sessions/:id/files 返回工作区内有界的 @ 文件候选', async () => {
+  const fixture = await createFixture();
+  const host = await startWebHost({
+    paths: fixture.paths,
+    port: 0,
+    bootCwd: fixture.repo,
+    log: () => undefined,
+    spawnWorker: () => new FakeWorker(),
+  });
+  try {
+    const client = makeClient(host);
+    const bootstrap = (await (await client.get('/api/bootstrap')).json()) as { workspaces: Array<{ id: string }> };
+    const workspaceId = bootstrap.workspaces[0]!.id;
+    const created = (await (await client.write('POST', `/api/workspaces/${workspaceId}/sessions`, {})).json()) as {
+      session: { sessionId: string };
+    };
+    const sessionId = created.session.sessionId;
+
+    const all = (await (await client.get(`/api/sessions/${sessionId}/files`)).json()) as {
+      items: Array<{ path: string; name: string }>;
+      truncated: boolean;
+    };
+    assert.deepEqual(all.items.map((item) => item.path), ['src/Service.java']);
+    assert.equal(all.truncated, false);
+
+    const filtered = (await (await client.get(`/api/sessions/${sessionId}/files?query=serv`)).json()) as {
+      items: Array<{ path: string }>;
+    };
+    assert.deepEqual(filtered.items.map((item) => item.path), ['src/Service.java']);
+    const none = (await (await client.get(`/api/sessions/${sessionId}/files?query=zzz`)).json()) as { items: unknown[] };
+    assert.deepEqual(none.items, []);
+    // 未认证 401；未知会话 404。
+    assert.equal((await fetch(`${client.base}/api/sessions/${sessionId}/files`)).status, 401);
+    assert.equal((await client.get('/api/sessions/not-exists/files')).status, 404);
+  } finally {
+    await host.shutdown('test');
+    await fixture.cleanup();
+  }
+});
