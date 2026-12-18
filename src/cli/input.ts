@@ -55,8 +55,11 @@ function maskCodeBlocks(text: string): string {
  *
  * 附件引用从指令文本中移除，只剩真正的自然语言说明；
  * 这样模型不会看到本地路径，也避免把路径当成指令的一部分。
+ *
+ * baseDir：相对路径的解析基准。Web 多工作区下必须传工作区 realpath（D2），
+ * 否则相对路径会落到 daemon 启动目录；省略时保持原样返回（CLI 兼容行为）。
  */
-export function parseUserInput(text: string, home: string): ParsedInput {
+export function parseUserInput(text: string, home: string, baseDir?: string): ParsedInput {
   const masked = maskCodeBlocks(text);
   const attachments: string[] = [];
   const ranges: Array<{ start: number; end: number }> = [];
@@ -68,7 +71,12 @@ export function parseUserInput(text: string, home: string): ParsedInput {
     if (value === '') {
       continue;
     }
-    attachments.push(expandHome(value, home));
+    const expanded = expandHome(value, home);
+    // 相对路径按基准目录解析；`$VAR` 等非路径字面量保持原样交由附件校验拒绝。
+    const resolved = baseDir !== undefined && !path.isAbsolute(expanded) && !expanded.startsWith('$')
+      ? path.resolve(baseDir, expanded)
+      : expanded;
+    attachments.push(resolved);
 
     const start = (match.index ?? 0) + (match[1]?.length ?? 0);
     ranges.push({ start, end: start + 1 + (quoted === undefined ? value.length : value.length + 2) });

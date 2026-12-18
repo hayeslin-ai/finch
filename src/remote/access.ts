@@ -31,12 +31,30 @@ export interface RemoteGrant {
   readonly maxFiles: number;
 }
 
+/** 一次远程尝试的预留上下文（D4.1 / H14）。 */
+export interface RemoteAttemptContext {
+  readonly grantId: string;
+  readonly grantGeneration: number;
+}
+
 export interface RemoteAccessOptions {
   readonly audit: AuditLedger;
   /** 剩余诊断预算；为 false 时拒绝新查询。 */
   readonly canWork: () => boolean;
   readonly limits: Limits;
   readonly queryTimeoutMs: number;
+  /**
+   * 每次远程尝试前的持久预留（D4.1）。
+   * 会话累计配额由宿主注入的 QueryQuota 持有；失败或崩溃不退款。
+   * 校验顺序中位于时间预算与授权内限额之后、发送查询帧之前。
+   */
+  readonly reserveAttempt?: (context: RemoteAttemptContext) => Promise<{ readonly ok: boolean; readonly message?: string }>;
+  /**
+   * 线性化点复核：持久化返回后、真正向受控传输提交查询帧之前再次检查
+   * 目标仍匹配、turn 执行中、无 pending dialog、未 closing/cancelled、grant 未撤销。
+   * 失效则不发字节，已预留次数不退款。
+   */
+  readonly canDispatch?: (context: RemoteAttemptContext) => boolean;
 }
 
 export interface AccessResult {
@@ -71,8 +89,18 @@ export class RemoteAccess {
     return this.registry.all();
   }
 
+  /** 当前授权内已用次数（begin 会清零；会话累计见 QueryQuota）。 */
   get queriesUsed(): number {
     return this.used;
+  }
+
+  get grantMaxQueries(): number {
+    return this.grant?.maxQueries ?? 0;
+  }
+
+  /** 当前授权代次；授权结束或替换时递增，迟到结果据此丢弃。 */
+  get grantGeneration(): number {
+    return this.generation;
   }
 
   /** 建立授权；调用方必须已经完成登录与身份核对。 */
@@ -201,9 +229,44 @@ export class RemoteAccess {
       };
     }
 
+    // 授权内计数先递增：失败与主动重试同样消耗配额，线性化复核失败也不退款。
     this.used += 1;
     const started = Date.now();
     const generation = this.generation;
+    const attemptContext: RemoteAttemptContext = { grantId: grant.id, grantGeneration: generation };
+
+    if (this.options.reserveAttempt !== undefined) {
+      let reserved: { ok: boolean; message?: string };
+      try {
+        reserved = await this.options.reserveAttempt(attemptContext);
+      } catch {
+        reserved = { ok: false, message: '查询配额持久化失败，已拒绝本次远程查询' };
+      }
+      if (!reserved.ok) {
+        return { ok: false, message: reserved.message ?? '查询配额预留失败，已拒绝本次远程查询' };
+      }
+    }
+
+    // 线性化点复核：持久化（可能排队/背压）返回后，状态可能已变化；失效则不发任何字节。
+    if (
+      generation !== this.generation ||
+      this.session !== session ||
+      this.grant !== grant ||
+      (this.options.canDispatch !== undefined && !this.options.canDispatch(attemptContext))
+    ) {
+      const message = '远程授权或执行状态在查询发送前已失效，本次查询未发送';
+      this.options.audit.record({
+        at: new Date().toISOString(),
+        operation,
+        target: grant.target,
+        params: describeQuery(query, label),
+        result: 'failed:dispatch-cancelled',
+        grant: grant.id,
+        durationMs: Date.now() - started,
+      });
+      return { ok: false, message };
+    }
+
     const result = await runQuery(session, query, this.options.queryTimeoutMs);
     const stale = generation !== this.generation;
 

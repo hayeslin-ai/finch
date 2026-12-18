@@ -29,8 +29,18 @@ export interface KnowledgeIo {
 
 export interface KnowledgeContext {
   readonly dataDir: string;
-  /** 当前诊断的作用域，通常是推导出的服务标识。 */
+  /** 当前诊断的主作用域：工作区 realpath 哈希（ws-<hash>）；CLI 与 Web 共用。 */
   readonly scopeId: string;
+  /**
+   * 人工确认绑定的旧 basename 作用域（D2 / H18）。
+   * 只读：新条目永远写入主作用域；旧条目的修订/失效保留原 scope 与 revision 链。
+   */
+  readonly legacyScopes?: readonly string[];
+}
+
+/** 当前上下文可读的全部作用域：主作用域在前，随后是明确绑定的旧作用域。 */
+function readableScopesOf(context: KnowledgeContext): readonly string[] {
+  return [context.scopeId, ...(context.legacyScopes ?? []).filter((scope) => scope !== context.scopeId)];
 }
 
 /** 候选条目；来自当前诊断，尚未入库。 */
@@ -52,26 +62,28 @@ export async function listEntries(context: KnowledgeContext): Promise<readonly K
   const { readdir } = await import('node:fs/promises');
   const path = await import('node:path');
 
-  const root = path.join(context.dataDir, 'knowledge', context.scopeId);
-  let directories: string[];
-  try {
-    directories = (await readdir(root, { withFileTypes: true }))
-      .filter((entry) => entry.isDirectory())
-      .map((entry) => entry.name);
-  } catch {
-    return [];
-  }
-
   const metas: KnowledgeMeta[] = [];
-  for (const entryId of directories) {
-    const revisions = await listRevisions(context.dataDir, context.scopeId, entryId);
-    const latest = revisions.at(-1);
-    if (latest === undefined) {
+  for (const scopeId of readableScopesOf(context)) {
+    const root = path.join(context.dataDir, 'knowledge', scopeId);
+    let directories: string[];
+    try {
+      directories = (await readdir(root, { withFileTypes: true }))
+        .filter((entry) => entry.isDirectory())
+        .map((entry) => entry.name);
+    } catch {
       continue;
     }
-    const entry = await readRevision(context.dataDir, context.scopeId, entryId, latest);
-    if (entry !== undefined) {
-      metas.push(entry.meta);
+
+    for (const entryId of directories) {
+      const revisions = await listRevisions(context.dataDir, scopeId, entryId);
+      const latest = revisions.at(-1);
+      if (latest === undefined) {
+        continue;
+      }
+      const entry = await readRevision(context.dataDir, scopeId, entryId, latest);
+      if (entry !== undefined) {
+        metas.push(entry.meta);
+      }
     }
   }
 
@@ -158,13 +170,23 @@ export async function invalidateEntry(
   entryId: string,
   io: KnowledgeIo,
 ): Promise<{ ok: boolean; message: string }> {
-  const revisions = await listRevisions(context.dataDir, context.scopeId, entryId);
+  // 旧条目保留原 storageScopeId 与 revision 链：先定位条目实际所在作用域（主作用域优先）。
+  let scopeId: string | undefined;
+  let revisions: readonly number[] = [];
+  for (const candidate of readableScopesOf(context)) {
+    const found = await listRevisions(context.dataDir, candidate, entryId);
+    if (found.length > 0) {
+      scopeId = candidate;
+      revisions = found;
+      break;
+    }
+  }
   const latest = revisions.at(-1);
-  if (latest === undefined) {
+  if (scopeId === undefined || latest === undefined) {
     return { ok: false, message: `条目不存在：${entryId}` };
   }
 
-  const entry = await readRevision(context.dataDir, context.scopeId, entryId, latest);
+  const entry = await readRevision(context.dataDir, scopeId, entryId, latest);
   if (entry === undefined) {
     return { ok: false, message: `条目无法读取：${entryId}` };
   }
@@ -181,7 +203,7 @@ export async function invalidateEntry(
   const meta = await saveRevision(context.dataDir, {
     meta: {
       entryId,
-      scopeId: context.scopeId,
+      scopeId,
       status: 'invalidated',
       title: entry.meta.title,
       errorSignature: entry.meta.errorSignature,
@@ -205,7 +227,12 @@ export async function searchAndRender(
   context: KnowledgeContext,
   terms: readonly string[],
 ): Promise<string> {
-  const hits = await searchKnowledge(context.dataDir, context.scopeId, terms, { limit: 3 });
+  const merged: Array<{ meta: KnowledgeMeta; relevance: number }> = [];
+  for (const scopeId of readableScopesOf(context)) {
+    const hits = await searchKnowledge(context.dataDir, scopeId, terms, { limit: 3 });
+    merged.push(...hits);
+  }
+  const hits = merged.sort((a, b) => b.relevance - a.relevance).slice(0, 3);
   if (hits.length === 0) {
     return '未找到已确认的故障经验。\n';
   }

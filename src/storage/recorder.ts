@@ -11,13 +11,22 @@
 import { appendEvent, type SessionEvent } from './session.js';
 
 export class SessionRecorder {
-  private seq = 0;
+  private seq: number;
   private tail: Promise<void> = Promise.resolve();
 
   constructor(
     private readonly stateDir: string,
     readonly sessionId: string,
-  ) {}
+    initialSeq = 0,
+  ) {
+    // 续接既有 events.jsonl 时必须从持久高水位往后编号（D4），否则 seq 撞号。
+    this.seq = Number.isFinite(initialSeq) && initialSeq > 0 ? Math.floor(initialSeq) : 0;
+  }
+
+  /** 当前已分配的最后一个序号；用于诊断与续接。 */
+  get lastSeq(): number {
+    return this.seq;
+  }
 
   /** 记录一条事件；不等待落盘。 */
   record(type: SessionEvent['type'], payload: Record<string, string | number> = {}): void {
