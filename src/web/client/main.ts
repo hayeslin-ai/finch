@@ -136,12 +136,58 @@ const state = {
   activeSessionIds: new Set<string>(),
   /** 当前会话进行中的 turnId（用于“停止生成”目标化 abort，D3）。 */
   currentTurnId: undefined as string | undefined,
-  warnings: [] as string[],
+  warnings: [] as WarningToast[],
   inputBusy: false,
   /** 后端服务已停止/正在关闭：禁用输入框与发送按钮，提示重新启动。 */
   serverDown: false,
   view: 'chat' as 'chat' | 'empty' | 'config' | 'knowledge' | 'workspace',
 };
+
+/** 顶部告警提示（toast 语义）：15 秒自动消失；点击“忽略”立即消失。 */
+interface WarningToast {
+  readonly id: number;
+  readonly text: string;
+  timer: number;
+}
+
+const WARNING_TTL_MS = 15_000;
+let warningSequence = 0;
+
+/** 展示一条告警：同文案已存在时重置其 15 秒计时并移到末尾，避免重复堆叠。 */
+function showWarning(text: string): void {
+  const existing = state.warnings.find((item) => item.text === text);
+  if (existing !== undefined) {
+    // 同文案重复触发：不堆叠，重置 15 秒自动消失计时。
+    clearTimeout(existing.timer);
+    existing.timer = setTimeout(() => dismissWarning(existing.id), WARNING_TTL_MS);
+    renderBanner();
+    return;
+  }
+  const id = ++warningSequence;
+  const toast: WarningToast = { id, text, timer: setTimeout(() => dismissWarning(id), WARNING_TTL_MS) };
+  state.warnings.push(toast);
+  renderBanner();
+}
+
+/** 立即移除指定告警（点击“忽略”或 15 秒到期）。 */
+function dismissWarning(id: number): void {
+  const index = state.warnings.findIndex((item) => item.id === id);
+  if (index < 0) return;
+  const [removed] = state.warnings.splice(index, 1);
+  if (removed !== undefined) clearTimeout(removed.timer);
+  renderBanner();
+}
+
+/** 按文案条件移除告警（服务停止/恢复时清理“finch web 服务”类提示）。 */
+function clearWarningsBy(predicate: (text: string) => boolean): void {
+  state.warnings = state.warnings.filter((item) => {
+    if (predicate(item.text)) {
+      clearTimeout(item.timer);
+      return false;
+    }
+    return true;
+  });
+}
 
 function el<K extends keyof HTMLElementTagNameMap>(
   tag: K,
@@ -263,8 +309,8 @@ function markServerDown(reason: string): void {
   if (state.serverDown) return;
   state.serverDown = true;
   streamAbort?.abort();
-  state.warnings = state.warnings.filter((item) => !item.includes('finch web 服务'));
-  state.warnings.push(reason);
+  clearWarningsBy((text) => text.includes('finch web 服务'));
+  showWarning(reason);
   renderBanner();
   renderComposer();
   renderHeader();
@@ -274,7 +320,7 @@ function markServerDown(reason: string): void {
 function markServerUp(): void {
   if (!state.serverDown) return;
   state.serverDown = false;
-  state.warnings = state.warnings.filter((item) => !item.includes('finch web 服务'));
+  clearWarningsBy((text) => text.includes('finch web 服务'));
   renderBanner();
   renderComposer();
   renderHeader();
@@ -478,13 +524,13 @@ async function reconcileBlock(sessionId: string | undefined, blockId: string): P
     });
     if (response.status === 404) {
       state.liveBlocks.delete(blockId);
-      state.warnings.push('resync_error：块已不可用');
+      showWarning('resync_error：块已不可用');
       renderAll();
       return;
     }
     if (!response.ok) {
       state.liveBlocks.delete(blockId);
-      state.warnings.push('resync_error：补查失败');
+      showWarning('resync_error：补查失败');
       renderAll();
       return;
     }
@@ -496,7 +542,7 @@ async function reconcileBlock(sessionId: string | undefined, blockId: string): P
     }
   } catch {
     state.liveBlocks.delete(blockId);
-    state.warnings.push('resync_error');
+    showWarning('resync_error');
     renderAll();
   }
 }
@@ -581,7 +627,7 @@ function applySessionEvent(event: SessionEvent): void {
     }
     case 'warning': {
       if (isForSelected(event)) {
-        state.warnings.push(event.message);
+        showWarning(event.message);
         renderBanner();
       }
       return;
@@ -635,11 +681,16 @@ function renderBanner(): void {
     const last = state.warnings.slice(-3);
     for (const warning of last) {
       container.append(
-        el('div', { className: 'banner warning' }, el('span', { text: warning }), el('button', { className: 'ghost', text: '忽略', onClick: () => {
-          const index = state.warnings.indexOf(warning);
-          if (index >= 0) state.warnings.splice(index, 1);
-          renderBanner();
-        } })),
+        el(
+          'div',
+          { className: 'banner warning' },
+          el('span', { text: warning.text }),
+          el('button', {
+            className: 'ghost',
+            text: '忽略',
+            onClick: () => dismissWarning(warning.id),
+          }),
+        ),
       );
     }
   }
@@ -1171,7 +1222,7 @@ async function respondDialog(dialogId: string, payload: Record<string, unknown>)
     state.dialogs.delete(dialogId);
     renderDialogs();
   } catch (error) {
-    state.warnings.push(error instanceof Error ? error.message : '提交失败');
+    showWarning(error instanceof Error ? error.message : '提交失败');
     renderBanner();
   }
 }
@@ -1209,7 +1260,7 @@ async function createNewSession(): Promise<void> {
     state.liveBlocks.clear();
     renderAll();
   } catch (error) {
-    state.warnings.push(error instanceof Error ? error.message : '创建会话失败');
+    showWarning(error instanceof Error ? error.message : '创建会话失败');
     renderBanner();
   }
 }
@@ -1227,7 +1278,7 @@ async function selectSession(workspaceId: string, sessionId: string): Promise<vo
     for (const live of transcript.live) state.liveBlocks.set(live.blockId, live);
   } catch {
     // 会话可能损坏：保留空视图并显示 warning。
-    state.warnings.push('读取转录失败');
+    showWarning('读取转录失败');
   }
   renderAll();
 }
@@ -1238,7 +1289,7 @@ async function sendMessage(): Promise<void> {
   const text = currentInputValue().trim();
   if (text === '') return;
   if (utf8Bytes(text) > 1024 * 1024) {
-    state.warnings.push('消息超过 1 MiB 上限');
+    showWarning('消息超过 1 MiB 上限');
     renderBanner();
     return;
   }
@@ -1248,7 +1299,7 @@ async function sendMessage(): Promise<void> {
     const name = cmd[1] ?? '';
     const candidate = SLASH_COMMAND_CANDIDATES.find((item) => item.name === name);
     if (candidate !== undefined && !candidate.supported) {
-      state.warnings.push(`/${name} 请在 CLI 中使用（Web 仅支持 /remote、/remote-close、/knowledge、/audit）`);
+      showWarning(`/${name} 请在 CLI 中使用（Web 仅支持 /remote、/remote-close、/knowledge、/audit）`);
       renderBanner();
       return;
     }
@@ -1261,7 +1312,7 @@ async function sendMessage(): Promise<void> {
   try {
     await apiWrite('POST', `/api/sessions/${encodeURIComponent(sessionId)}/message`, { text });
   } catch (error) {
-    state.warnings.push(error instanceof Error ? error.message : '发送失败');
+    showWarning(error instanceof Error ? error.message : '发送失败');
     renderBanner();
   }
 }
@@ -1275,7 +1326,7 @@ async function stopGeneration(): Promise<void> {
   try {
     await apiWrite('POST', `/api/sessions/${encodeURIComponent(sessionId)}/abort`, { turnId });
   } catch (error) {
-    state.warnings.push(error instanceof Error ? error.message : '停止失败');
+    showWarning(error instanceof Error ? error.message : '停止失败');
     renderBanner();
   }
 }
@@ -1289,7 +1340,7 @@ async function renameCurrent(): Promise<void> {
     await apiWrite('PATCH', `/api/sessions/${encodeURIComponent(sessionId)}`, { title: title.trim() });
     await refreshBootstrap();
   } catch (error) {
-    state.warnings.push(error instanceof Error ? error.message : '重命名失败');
+    showWarning(error instanceof Error ? error.message : '重命名失败');
     renderBanner();
   }
 }
@@ -1306,7 +1357,7 @@ async function deleteCurrent(): Promise<void> {
     state.liveBlocks.clear();
     await refreshBootstrap();
   } catch (error) {
-    state.warnings.push(error instanceof Error ? error.message : '删除失败');
+    showWarning(error instanceof Error ? error.message : '删除失败');
     renderBanner();
   }
 }
@@ -1565,7 +1616,7 @@ function openConfig(): void {
                   legacyScopeId: scope.legacyScopeId,
                   revision: 0,
                 }).then(refreshBootstrap).catch((error: unknown) => {
-                  state.warnings.push(error instanceof Error ? error.message : '关联失败');
+                  showWarning(error instanceof Error ? error.message : '关联失败');
                   renderBanner();
                 });
               },
@@ -1581,7 +1632,7 @@ function openConfig(): void {
                   legacyScopeId: scope.legacyScopeId,
                   revision: bound.revision,
                 }).then(refreshBootstrap).catch((error: unknown) => {
-                  state.warnings.push(error instanceof Error ? error.message : '解除失败');
+                  showWarning(error instanceof Error ? error.message : '解除失败');
                   renderBanner();
                 });
               },
@@ -1616,11 +1667,11 @@ async function saveConfig(method: string, path: string, body: Record<string, unk
   try {
     await apiWrite(method, path, body);
     await refreshBootstrap();
-    state.warnings.push('配置已保存（新会话生效）');
+    showWarning('配置已保存（新会话生效）');
     renderBanner();
   } catch (error) {
     const message = error instanceof ApiError ? error.message : '保存失败';
-    state.warnings.push(message);
+    showWarning(message);
     renderBanner();
   }
 }
@@ -1666,7 +1717,7 @@ function openWorkspacePicker(): void {
         await refreshBootstrap();
         drawer.classList.remove('open');
       }).catch((error: unknown) => {
-        state.warnings.push(error instanceof Error ? error.message : '注册失败');
+        showWarning(error instanceof Error ? error.message : '注册失败');
         renderBanner();
       });
     } })),
