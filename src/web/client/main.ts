@@ -11,6 +11,8 @@
  */
 import { renderMarkdown } from '../shared/markdown.js';
 import {
+  matchSlashCommands,
+  SLASH_COMMAND_CANDIDATES,
   utf8Bytes,
   type DialogView,
   type LiveEntry,
@@ -838,21 +840,32 @@ function renderTool(
   return details;
 }
 
-function renderComposer(): void {
+/** 输入框与斜杠命令候选菜单（只创建一次，避免重渲染清空用户正在输入的内容）。 */
+interface ComposerElements {
+  readonly root: HTMLElement;
+  readonly textarea: HTMLTextAreaElement;
+  readonly menu: HTMLElement;
+  readonly send: HTMLButtonElement;
+  menuOpen: boolean;
+  candidates: ReturnType<typeof matchSlashCommands>['candidates'];
+  activeIndex: number;
+}
+
+let composerEls: ComposerElements | undefined;
+
+function initComposer(): void {
   const composer = document.getElementById('composer');
   if (composer === null) return;
   clear(composer);
-  const disabled = state.selectedSessionId === undefined;
+  const menu = el('div', { className: 'cmd-menu', hidden: true, role: 'listbox', 'aria-label': '命令候选' });
   const textarea = el('textarea', {
     id: 'composer-input',
-    placeholder: disabled ? '先选择或新建会话…' : '输入日志、@ 附件或 / 命令…',
+    placeholder: '输入日志、@ 附件或 / 命令…',
     rows: 3,
-    disabled,
-  });
+  }) as HTMLTextAreaElement;
   const send = el('button', {
     className: 'send-btn',
-    text: state.inputBusy ? '停止生成' : '发送',
-    disabled,
+    text: '发送',
     onClick: () => {
       if (state.inputBusy) {
         void stopGeneration();
@@ -860,15 +873,132 @@ function renderComposer(): void {
         void sendMessage();
       }
     },
-  });
-  composer.append(textarea, send);
+  }) as HTMLButtonElement;
+  const wrap = el('div', { className: 'composer-input-wrap' }, menu, textarea);
+  composer.append(wrap, send);
+
+  textarea.addEventListener('input', () => updateCommandMenu());
   textarea.addEventListener('keydown', (event) => {
     const ke = event as KeyboardEvent;
+    if (composerEls === undefined) return;
+    if (composerEls.menuOpen) {
+      if (ke.key === 'ArrowDown') {
+        ke.preventDefault();
+        composerEls.activeIndex = (composerEls.activeIndex + 1) % composerEls.candidates.length;
+        renderCommandMenu();
+        return;
+      }
+      if (ke.key === 'ArrowUp') {
+        ke.preventDefault();
+        composerEls.activeIndex =
+          (composerEls.activeIndex - 1 + composerEls.candidates.length) % composerEls.candidates.length;
+        renderCommandMenu();
+        return;
+      }
+      if (ke.key === 'Tab' || (ke.key === 'Enter' && !ke.shiftKey)) {
+        const chosen = composerEls.candidates[composerEls.activeIndex];
+        if (chosen !== undefined) {
+          ke.preventDefault();
+          // 先把候选命令名填入输入框（带尾随空格方便继续输入参数），关闭菜单；
+          // Enter 在候选菜单打开时只做补全，不直接发送。
+          insertCommand(chosen.name);
+          return;
+        }
+      }
+      if (ke.key === 'Escape') {
+        ke.preventDefault();
+        ke.stopPropagation();
+        composerEls.menuOpen = false;
+        renderCommandMenu();
+        return;
+      }
+    }
     if (ke.key === 'Enter' && !ke.shiftKey) {
       ke.preventDefault();
       void sendMessage();
     }
   });
+
+  composerEls = { root: wrap, textarea, menu, send, menuOpen: false, candidates: [], activeIndex: 0 };
+  renderComposer();
+}
+
+/** 把选中的命令填入输入框：替换首个 token，保留其后参数（若有），并聚焦。 */
+function insertCommand(name: string): void {
+  if (composerEls === undefined) return;
+  const value = composerEls.textarea.value;
+  const trimmedStart = value.trimStart();
+  const rest = trimmedStart.replace(/^\/[A-Za-z0-9_-]*/, '').trimStart();
+  composerEls.textarea.value = rest === '' ? `/${name} ` : `/${name} ${rest}`;
+  composerEls.menuOpen = false;
+  renderCommandMenu();
+  composerEls.textarea.focus();
+  const length = composerEls.textarea.value.length;
+  try {
+    composerEls.textarea.setSelectionRange(length, length);
+  } catch {
+    // 某些环境不支持 setSelectionRange：忽略。
+  }
+}
+
+/** 根据输入框当前内容刷新候选列表（`/` 开头且尚未输入空格时列出）。 */
+function updateCommandMenu(): void {
+  if (composerEls === undefined) return;
+  const { candidates } = matchSlashCommands(composerEls.textarea.value);
+  composerEls.candidates = candidates;
+  composerEls.activeIndex = 0;
+  composerEls.menuOpen = candidates.length > 0;
+  renderCommandMenu();
+}
+
+function renderCommandMenu(): void {
+  if (composerEls === undefined) return;
+  const { menu, candidates, activeIndex, menuOpen } = composerEls;
+  clear(menu);
+  menu.hidden = !menuOpen || candidates.length === 0;
+  if (menu.hidden) return;
+  candidates.forEach((candidate, index) => {
+    const item = el(
+      'div',
+      {
+        className: `cmd-item${index === activeIndex ? ' active' : ''}${candidate.supported ? '' : ' unsupported'}`,
+        role: 'option',
+        'aria-selected': index === activeIndex ? 'true' : 'false',
+        onMousedown: (event: Event) => {
+          // mousedown 而非 click：避免 textarea 先失焦导致选择丢失。
+          event.preventDefault();
+          insertCommand(candidate.name);
+        },
+        onMouseenter: () => {
+          if (composerEls !== undefined && composerEls.activeIndex !== index) {
+            composerEls.activeIndex = index;
+            renderCommandMenu();
+          }
+        },
+      },
+      el('span', { className: 'cmd-name', text: candidate.usage }),
+      el('span', { className: 'cmd-desc', text: candidate.description }),
+    );
+    menu.append(item);
+  });
+  const active = menu.children[activeIndex] as HTMLElement | undefined;
+  active?.scrollIntoView({ block: 'nearest' });
+}
+
+function renderComposer(): void {
+  if (composerEls === undefined) {
+    initComposer();
+    if (composerEls === undefined) return;
+  }
+  const disabled = state.selectedSessionId === undefined;
+  composerEls.textarea.disabled = disabled;
+  composerEls.textarea.placeholder = disabled ? '先选择或新建会话…' : '输入日志、@ 附件或 / 命令…';
+  composerEls.send.textContent = state.inputBusy ? '停止生成' : '发送';
+  composerEls.send.disabled = disabled;
+  if (disabled) {
+    composerEls.menuOpen = false;
+    renderCommandMenu();
+  }
 }
 
 function currentInputValue(): string {
@@ -877,6 +1007,12 @@ function currentInputValue(): string {
 }
 
 function clearInput(): void {
+  if (composerEls !== undefined) {
+    composerEls.textarea.value = '';
+    composerEls.menuOpen = false;
+    renderCommandMenu();
+    return;
+  }
   const input = document.getElementById('composer-input') as HTMLTextAreaElement | null;
   if (input !== null) input.value = '';
 }
@@ -1037,7 +1173,22 @@ async function sendMessage(): Promise<void> {
     renderBanner();
     return;
   }
+  // 客户端先提示：已知的内置命令在 Web 不可用，需在 CLI 中使用（服务端仍强制 400）。
+  const cmd = /^\/([A-Za-z0-9_-]+)/.exec(text.trimStart());
+  if (cmd !== null) {
+    const name = cmd[1] ?? '';
+    const candidate = SLASH_COMMAND_CANDIDATES.find((item) => item.name === name);
+    if (candidate !== undefined && !candidate.supported) {
+      state.warnings.push(`/${name} 请在 CLI 中使用（Web 仅支持 /remote、/remote-close、/knowledge、/audit）`);
+      renderBanner();
+      return;
+    }
+  }
   clearInput();
+  if (composerEls !== undefined) {
+    composerEls.menuOpen = false;
+    renderCommandMenu();
+  }
   try {
     await apiWrite('POST', `/api/sessions/${encodeURIComponent(sessionId)}/message`, { text });
   } catch (error) {
@@ -1476,6 +1627,7 @@ function mountShell(): void {
       el('div', { className: 'dialog-layer', id: 'dialog-layer' }),
     ),
   );
+  initComposer();
 }
 
 document.addEventListener('keydown', (event) => {

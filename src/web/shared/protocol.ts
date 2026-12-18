@@ -301,6 +301,54 @@ export const LIMITS = {
 /** 允许的斜杠命令（其余内置命令服务端 400 unsupported_command）。 */
 export const ALLOWED_COMMANDS = new Set(['remote', 'remote-close', 'knowledge', 'audit']);
 
+/** 斜杠命令候选（前端自动补全 + 客户端提示；supported=false 的内置命令需在 CLI 使用）。 */
+export interface SlashCommandCandidate {
+  readonly name: string;
+  readonly usage: string;
+  readonly description: string;
+  readonly supported: boolean;
+}
+
+export const SLASH_COMMAND_CANDIDATES: readonly SlashCommandCandidate[] = [
+  { name: 'remote', usage: '/remote <目标IP> <自然语言诉求>', description: '发起远程只读日志查询（先确认计划再登录）', supported: true },
+  { name: 'remote-close', usage: '/remote-close', description: '结束远程授权并断开连接', supported: true },
+  { name: 'audit', usage: '/audit [条数]', description: '查看最近工具操作摘要', supported: true },
+  { name: 'knowledge', usage: '/knowledge [search|save|invalidate]', description: '查看、检索或保存故障经验', supported: true },
+  { name: 'new', usage: '/new', description: '新建会话（请在 CLI 中使用）', supported: false },
+  { name: 'model', usage: '/model', description: '切换模型（请在 CLI 中使用）', supported: false },
+  { name: 'help', usage: '/help', description: '帮助（请在 CLI 中使用）', supported: false },
+  { name: 'exit', usage: '/exit', description: '退出（请在 CLI 中使用）', supported: false },
+  { name: 'resume', usage: '/resume', description: '恢复会话（请在 CLI 中使用）', supported: false },
+  { name: 'reload', usage: '/reload', description: '重新加载（请在 CLI 中使用）', supported: false },
+  { name: 'fork', usage: '/fork', description: '分叉会话（请在 CLI 中使用）', supported: false },
+];
+
+/**
+ * 判断输入是否处于“正在输入斜杠命令名”状态并返回候选。
+ * 仅当首个 token 形如 `/name` 且后面没有空白（尚未输入参数）时展示候选菜单。
+ */
+export function matchSlashCommands(input: string): {
+  readonly prefix: string;
+  readonly candidates: readonly SlashCommandCandidate[];
+} {
+  const trimmed = input.trimStart();
+  const match = /^\/([A-Za-z0-9_-]*)$/.exec(trimmed);
+  if (match === null) {
+    return { prefix: '', candidates: [] };
+  }
+  const prefix = (match[1] ?? '').toLowerCase();
+  const candidates = SLASH_COMMAND_CANDIDATES.filter((item) =>
+    item.name.toLowerCase().startsWith(prefix),
+  ).sort((a, b) => {
+    // 精确匹配优先，其次 supported 在前，再按名称长度
+    if (a.name.toLowerCase() === prefix && b.name.toLowerCase() !== prefix) return -1;
+    if (b.name.toLowerCase() === prefix && a.name.toLowerCase() !== prefix) return 1;
+    if (a.supported !== b.supported) return a.supported ? -1 : 1;
+    return a.name.length - b.name.length || a.name.localeCompare(b.name);
+  });
+  return { prefix, candidates };
+}
+
 /** 命令结果摘要。 */
 export interface CommandResult {
   readonly disposition: 'handled';
