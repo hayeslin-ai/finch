@@ -1,17 +1,18 @@
 {
   "$schema": "https://pi.dev/schemas/models.schema.json",
   "providers": {
-    "example": {
+    "Magpie": {
       "baseUrl": "http://127.0.0.1:3425/v1",
       "api": "openai-responses",
-      "apiKey": "$MODEL_API_KEY",
+      "apiKey": "magpie",
       "models": [
         {
-          "id": "group/example-model",
-          "name": "example-model",
+          "id": "group/md-default",
+          "name": "md-default",
+          "input": ["text", "image"],
+          "contextWindow": 1280000,
+          "maxTokens": 320000,
           "reasoning": true,
-          "contextWindow": 128000,
-          "maxTokens": 16384,
           "thinkingLevelMap": {
             "xhigh": "xhigh",
             "max": "max"
