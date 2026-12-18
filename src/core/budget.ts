@@ -66,6 +66,25 @@ export class BudgetController {
     this.phase = 'paused';
   }
 
+  /**
+   * 恢复已消耗时间的高水位（会话恢复 / 崩溃恢复时使用，D4）。
+   *
+   * 只允许抬高已消耗值，且不能超过总量；不修改 phase，不发放新许可。
+   * cancelled 为终态：取消后的预算不接受恢复。
+   */
+  restoreConsumed(consumedMs: number): void {
+    if (this.phase === 'cancelled') {
+      return;
+    }
+    if (!Number.isFinite(consumedMs) || consumedMs <= 0) {
+      return;
+    }
+    const bounded = Math.min(consumedMs, this.totalMs);
+    if (bounded > this.consumedMs) {
+      this.consumedMs = bounded;
+    }
+  }
+
   /** 从暂停恢复。 */
   resume(): void {
     if (this.phase !== 'paused') {

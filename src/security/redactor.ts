@@ -74,6 +74,27 @@ export class Redactor {
     return this.forward.size;
   }
 
+  /**
+   * 预留占位符编号高水位（历史恢复时使用，D4）。
+   *
+   * WHY：恢复的历史条目里带有 `<API_KEY_3>` 等占位符，新会话若从 1 重新编号，
+   * 新秘密可能与历史占位符撞号，让用户误以为是同一个值。
+   * 每 label 上限 100000：超出时拒绝恢复，不建立无界编号。
+   */
+  reserve(label: string, upTo: number): { ok: true } | { ok: false; reason: string } {
+    if (!Number.isInteger(upTo) || upTo < 0) {
+      return { ok: false, reason: '占位符预留编号必须是非负整数' };
+    }
+    if (upTo > 100_000) {
+      return { ok: false, reason: `占位符预留编号超出上限（${String(upTo)}）` };
+    }
+    const current = this.counter.get(label) ?? 0;
+    if (upTo > current) {
+      this.counter.set(label, upTo);
+    }
+    return { ok: true };
+  }
+
   /** 丢弃映射引用；GC 时机由运行时决定，这里不宣称强制擦除内存。 */
   clear(): void {
     this.counter.clear();
@@ -91,4 +112,24 @@ export class Redactor {
     this.forward.set(value, placeholder);
     return placeholder;
   }
+}
+
+/** 内置占位符匹配：`<LABEL_数字>`；只统计已知内置规则 label。 */
+const PLACEHOLDER_PATTERN = /<([A-Z][A-Z_]*?)_(\d+)>/g;
+
+/** 扫描文本中全部内置占位符的最大编号；按 label 返回。 */
+export function scanPlaceholderMax(text: string): Map<string, number> {
+  const known = new Set(DEFAULT_RULES.map((rule) => rule.label));
+  const result = new Map<string, number>();
+  for (const match of text.matchAll(PLACEHOLDER_PATTERN)) {
+    const label = match[1] ?? '';
+    const value = Number(match[2] ?? '0');
+    if (!known.has(label) || !Number.isFinite(value)) {
+      continue;
+    }
+    if (value > (result.get(label) ?? 0)) {
+      result.set(label, value);
+    }
+  }
+  return result;
 }
