@@ -711,3 +711,55 @@
 - 复核 `init` 改为读取 `templates/` 后，安装书已同步：`.env` 模板含全部远程键；`models.json` 模板含占位 provider，需替换；`MODEL_API_KEY` 需用户自行添加。
 - 未验证：不同 Linux 发行版的包名/版本差异、真实网络下载、真实模型网关与堡垒机；首次实际执行时按停止条件报告。
 - 范围外：未修改 README、未提交 Git、未在用户机器上执行安装。
+
+## Web 入口设计方案（`finch web`）
+
+设计文档：`docs/WEB_DESIGN.md`（V6 已完成三路独立初审、问题回写及主审文档校验；本轮仅获准修订设计和复审，M1 实现仍未放行）。
+
+- [x] 调研 Pi SDK 能力、现有组装根/扩展/脱敏/会话落盘边界，结论标注文件与行号。
+- [x] 输出总体架构、安全边界、会话模型、SSE 协议、历史存储、配置写入与文件级改动清单。
+- [x] 将设计方案存入 `docs/WEB_DESIGN.md`。
+- [x] v1 评审：识别 daemon、配置写入、运行时隔离、Web 会话污染 CLI 历史、epoch、并发契约和多 provider 凭证冲突等阻塞项。
+- [x] 产出可交互 UI 原型 `docs/mockups/web-ui.html`（工作区/会话侧栏、左右对话、远程计划确认、配置抽屉、添加工作区、空态）。
+- [x] 用户确认：左侧工作区→会话、右侧对话；Web 添加工作区；多会话并发；历史可继续（追加同一记录、脱敏播种）；标题取首条消息 40 字符；不参考 `pi-web` 代码。
+- [x] 确认 daemon 形态（前台 + start/stop/status/open，30 分钟空闲退出，单实例）、并发上限（活跃 4 / 全局轮次 2 / 闲置 30 分钟卸载）、对话框路由（当前会话自动弹窗，其他会话红点+横幅）。
+- [x] 确认浏览器关闭不影响服务端执行；进程退出按 `interrupted` 标记并用转录播种恢复。
+- [x] v2/v3/v4 修订：查看/激活分离、seq 水位、`@` 相对路径基准、卸载顺序、LRU、凭证三态、daemon IPC、播种刷新、事件生命周期和错误契约。
+- [x] v5 审查修订：PRD/TECH_SPEC 边界同步、worker 环境白名单、prepared input 单次副作用、turnId/epoch 预留、starting fail-closed、durable seq/eventId、persistence_error、资源字节上限、配置 journal、预算高水位恢复、幂等写请求、DOM/XSS 和状态目录权限。
+- [x] V6 修订：更新 `docs/WEB_DESIGN.md` 的流式脱敏、配置隔离、凭证默认值、查询配额、持久幂等、堡垒机来源、模型恢复、旧知识兼容、预算状态和 HTTP drain；同步 PRD/TECH_SPEC/decisions 与既有 lessons。
+- [x] V6 独立复审：分别核对安全配置、运行时恢复、产品兼容契约；确认问题修回文档，附文档校验与复审证据。
+- [x] M0 文档/worker/播种门禁：完成离线验证并附输出。
+- [x] 用户显式放行 M1–M6 并按阶段实施（2026-12-18，见下方 Review）。
+
+### Review
+
+- 修订证据：`docs/WEB_DESIGN.md` V6 已落盘，十项对照见 §10；PRD V1.14、TECH_SPEC 1.16 与 V6 决策记录已同步。实现/测试/构建配置未修改。
+- 复审证据：三路只读初审已完成，workflow `37e1064a-6169-4886-a827-b97f9f8f8f73`，方向为安全配置、运行时恢复、产品兼容。初审提出八条反馈，修订闭环见 V6 §10 的处理表；没有将初审发现阻塞写成原稿已经通过。
+- 已确认并修回六项：Cookie 跨端口认证泄漏（改显式 Bearer/fragment/fetch SSE）、转录窗口外 final 补查、发送帧前预算/授权复核、所有关闭 await 的统一 deadline、AC-33/技术覆盖矩阵配置冲突、AC-32/交付范围旧 traceId 入口。
+- 两项核实结论：配置锁的保证明确限于协议参与者，旧版本/外部手工并发写不在支持范围；“loopback HTTP 即支持无认证 provider”不成立（compose.ts:189），但采纳元数据编辑保留缺失字段/headers、不隐式新增引用。
+- 文档校验证据：`git diff --check` 退出 0；内联 Python validate 输出 `PASS — 6 Markdown files; V6 contracts 10/10; review follow-ups 8/8`，版本/来源/围栏/冲突标记检查通过，`implementation files changed: 0`。这只证明文档一致性，不代替 M0 或功能验收。
+- 未验证：M0 的真实 Pi worker 快照注入、prepared-input、播种可见性、StreamGuard、QueryQuota、持久请求/配置事务和浏览器链路；本轮只写设计与验收方案，不能代替实际实现验证。
+- Lessons：回填配置唯一来源、预算/生命周期、流式出口与审查先核实规则，新增副作用前持久幂等规则；本次前四类规则各达到三个不同日期，建议后续晋升相应硬约束，不在本轮改 code-standards。
+- 范围：仅修改设计/产品/技术约束、决策、任务和经验文档，不连接真实服务器，不调用真实模型或凭证。
+
+## Web 版实现（`finch web`，2026-12-18）
+
+用户显式要求按 `docs/WEB_DESIGN.md` V6 完成 M0 与 M1–M6 实现；全程不调用真实模型、不连接真实服务器、不使用真实凭证。
+
+- [x] M0 离线门禁：真实 SDK `modelsPath: null + registerProvider` 快照注册、`appendCustomMessageEntry + refreshContext` 播种可见性（`tests/integration/assembly-web.test.ts`、`tests/unit/history-seed.test.ts`）；StreamGuard 任意切分/噪声边界（`tests/unit/stream-guard.test.ts`）；QueryQuota 与持久预留（`tests/unit/query-quota.test.ts`）；持久请求账本（`tests/unit/request-store.test.ts`）；配置事务崩溃点（`tests/unit/config-transaction.test.ts`）；旧知识映射（`tests/unit/knowledge-scope-map.test.ts`）。
+- [x] M1 CLI/HTTP/auth/静态资源/协议/路由骨架：`src/cli/web-command.ts`、`src/web/{server,auth,http-utils,routes,sse}.ts`、`src/web/shared/{protocol,markdown}.ts`、`assets/web/{index.html,app.css}`、`tsconfig.web.json`；`finch web [start|stop|status|open]` 已接入 `src/cli/main.ts` 与 help。
+- [x] M2 workspace/session/turn/request store、旧知识映射、配置事务底层：`src/web/{workspace-store,fs-browse,session-store,request-store,routes}.ts`、`src/config/{transaction,env-update,config-service}.ts`、`src/knowledge/scope-map.ts`、`src/core/{service-id,query-quota}.ts`、`src/config/load.ts` 接入共同锁与快照。
+- [x] M3 runtime-manager、web-host/UI、QueryQuota、SSE、StreamGuard、send/abort/close：`src/web/runtime-manager.ts`、`src/app/{web-host,web-ui,history-seed,session-core,snapshot-provider,web-types}.ts`、`src/agent/{worker,worker-protocol,worker-client,audit-summary}.ts`；`src/remote/access.ts` 增加执行点预留与线性化复核；`src/security/{stream-guard,redactor}.ts`（reserve/扫描）。
+- [x] M4 历史播种、失效模型重绑、上下文限额：`src/app/history-seed.ts`、`routes.openSession` 的 `model_unavailable` / `model_rebind_forbidden` 窄例外。
+- [x] M5 config-service、env-update、事务状态机、请求账本接线与配置 UI：`buildConfigView` 安全视图；keep/reference/literal 联合类型；`upsertProvider` 默认语义；Web 设置抽屉。
+- [x] M6 daemon/日志、打包、客户端 UI、文档同步：`finch web start/stop/status/open`；`assets/web/*`、`src/web/client/main.ts`；`package.json` `files` 增加 `dist/web/`；README 增补 Web 用法。
+- [x] 验证：`npm run typecheck` 通过；`npm test` 410/410；`npm run pack:check` 含 `dist/web/`、`assets/web/` 与 `dist/src/agent/worker.js`；CLI 实跑 `web start → status → open → bootstrap 200/401 → root 200 → second start → stop → status(3)` 与前台 `SIGINT` 干净退出。
+
+### Review
+
+- 证据：`npm run typecheck` 无输出（通过）；`npm test` → `tests 410 / pass 410 / fail 0`；`npm run pack:check` 266 项，含 `assets/web/index.html`、`assets/web/app.css`、`dist/web/client/main.js`、`dist/web/shared/protocol.js`、`dist/web/shared/markdown.js`、`dist/src/agent/worker.js`，不含 `tests/`。
+- CLI 冒烟（隔离 HOME，`web start --port 0 --no-open`）：入口 URL 含 64 位 token；`web status` 输出去 token 的 JSON；`open` 打印原 URL；`/api/bootstrap` 带 Bearer 200、无认证 401；`/` 与 `/static/client/main.js` 200；二次 `start` 打印已有实例并退出 0；`stop` SIGTERM 后 `status` 退出 3；状态目录 0700 仅留 `daemon.log`/`requests`/`workspaces.json`。前台模式 `SIGINT` 退出码 0。
+- 集成证据：`tests/integration/web-server.test.ts` 覆盖 401/403/404/409/415/429、Host/Origin、Cookie 不授权 API、幂等重放与冲突、SSE snapshot/`server.shutdown`、流式帧不含 `sk-ABCDEFGHIJK…` 任何前半段、工具在宿主执行并回传、`/knowledge save` 对话框首答生效与 409/404、handled 命令不启动预算、abort 旧目标不误停新 turn；`web-config.test.ts` 覆盖工作区边界、keep 保留字面量凭证与 headers、旧模型失效 `open{model}` 同 sessionId 重绑与 `model_rebind_forbidden`；`assembly-web.test.ts` 用真实 worker 验证受理 202 → 失败结算 → 重启同会话 seq 连续 → 配置保存后旧会话额度固定、新会话生效。
+- 架构证据：`tests/unit/architecture.test.ts` 新增 web 层不导入 Pi SDK、client 不导入 `node:`、core/config/agent 不反向依赖 web 的静态检查；SDK 类型经 `src/app/web-types.ts` 再导出。
+- 未验证（需用户环境/明确授权）：真实浏览器手工验收（普通/final-only 流式、Esc 隐藏重开、多标签页对话框、模型重绑与旧知识关联 UI 点击链路）、真实模型网关与真实堡垒机登录链路、Windows（不支持）；`stream-guard` 超长候选 8 KiB 边界之后的完整浏览器表现未做人工确认。
+- 已知边界：daemon 空闲 60 秒轮询在测试中未做 30 分钟实等（逻辑按 `LIMITS` 实现）；`postMessage` 对 `/remote` 内部 kickoff turn 的 202/200 语义沿用 D7.1 的 handled 响应（`requestId` 共用）。

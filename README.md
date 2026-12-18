@@ -164,7 +164,26 @@ finch
 | `finch provider` | 配置模型 provider（交互式） |
 | `finch jumpserver` | 配置堡垒机账号与认证（交互式） |
 | `finch update [--yes]` | 升级到最新版 |
+| `finch web [--port 8317] [--no-open]` | 启动本地单用户 Web 界面（前台，仅绑定 127.0.0.1） |
+| `finch web start \| stop \| status \| open` | 本地 Web daemon 生命周期（默认 30 分钟空闲退出） |
 | `finch --version` / `--help` | 版本与帮助 |
+
+### 本地 Web 界面
+
+`finch web` 在同一套只读工具、脱敏、预算、远程计划确认与知识库之上提供本地单用户界面：
+
+- 仅绑定 `127.0.0.1`；启动生成一次性入口 `http://127.0.0.1:<port>/#token=<token>`，
+  token 只在入口 fragment 中传递，API 与 SSE 一律要求显式 `Authorization: Bearer`，不使用 Cookie。
+- `finch web start` 派生后台 daemon（日志在 `~/.local/state/finch/web/daemon.log`，0600）；
+  `finch web status` 只显示 pid/port/cwd/startedAt/version/status，不输出 token；
+  `finch web open` 重新打开入口；`finch web stop` 先 SIGTERM 并在 20 秒后核实强制结束。
+- 工作区按 realpath 哈希隔离，会话与 CLI 历史分开存放在 `~/.local/state/finch/web/`；
+  查看转录不激活运行时，发送消息才启动受控 SDK worker。
+- 设置页可修改模型 provider、堡垒机与限额配置（与 CLI 共用同一 `config.lock` 与两文件事务）；
+  更新已有 provider 且未提交凭证变更时保留原凭证（keep），新建默认 `$变量引用`，
+  字面量模式必须显式输入新值。
+- 历史恢复只播种已脱敏对话与工具摘要（不恢复证据库、附件与远程授权）；
+  旧模型失效且会话未激活时可在界面显式重新选择模型，其余切模型仍需新建会话。
 
 ### 三种日志入口
 
