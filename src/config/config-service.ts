@@ -68,9 +68,16 @@ export class ConfigServiceError extends Error {
 }
 
 /** 安全配置视图：可返回给浏览器，不含任何密钥值。 */
+export interface RemoteStatusView {
+  readonly available: boolean;
+  readonly missing: readonly string[];
+  readonly issues: readonly { readonly key: string; readonly reason: string }[];
+}
+
 export interface ConfigView {
   readonly revision: string;
   readonly remote: Record<string, { readonly configured: boolean; readonly value?: string }>;
+  readonly remoteStatus: RemoteStatusView;
   readonly limits: Record<string, number>;
   readonly providers: ReadonlyArray<{
     readonly providerId: string;
@@ -123,6 +130,30 @@ export function buildConfigView(snapshot: ConfigSnapshot): ConfigView {
       remote[key] = { configured: value !== '', value };
     }
   }
+
+  const missingRemote: string[] = [];
+  const remoteIssues: Array<{ key: string; reason: string }> = [];
+  for (const key of REMOTE_ENV_KEYS) {
+    const value = snapshot.values.get(key)?.trim() ?? '';
+    if (value === '') {
+      missingRemote.push(key);
+      continue;
+    }
+    const problem = validateEnvEntry(key, value);
+    if (problem !== undefined) {
+      remoteIssues.push({ key, reason: problem });
+    }
+  }
+  const baseOk =
+    snapshot.envErrors.length === 0 &&
+    snapshot.limitIssues.length === 0 &&
+    snapshot.unsafeReasons.length === 0 &&
+    snapshot.modelsError === undefined;
+  const remoteStatus: RemoteStatusView = {
+    available: baseOk && missingRemote.length === 0 && remoteIssues.length === 0,
+    missing: missingRemote,
+    issues: remoteIssues,
+  };
 
   const limits: Record<string, number> = {};
   for (const key of Object.keys(LIMIT_SPECS)) {
@@ -184,6 +215,7 @@ export function buildConfigView(snapshot: ConfigSnapshot): ConfigView {
   return {
     revision: snapshot.revision,
     remote,
+    remoteStatus,
     limits,
     providers,
     candidates: snapshot.candidates,
@@ -426,10 +458,11 @@ export function planProviderUpdate(snapshot: ConfigSnapshot, rawDraft: unknown):
       throw new ConfigServiceError('invalid_request', '模型凭证不得引用登录配置变量');
     }
     if (credentialValue !== undefined && credentialValue !== '') {
-      const problem = validateLiteralValue(credentialValue);
-      if (problem !== undefined) {
-        throw new ConfigServiceError('invalid_request', problem);
-      }
+      // 模型密钥直接保存到 models.json（literal），不再写入 .env。
+      throw new ConfigServiceError(
+        'invalid_request',
+        'reference 模式不写入 .env；如需保存密钥，请选择 literal 模式（直接写入 models.json）',
+      );
     }
     if (existingRef !== undefined && existingRef !== credentialVar && input['confirmCredentialVarChange'] !== true) {
       throw new ConfigServiceError('invalid_request', '更换已有凭证变量必须显式确认', {
@@ -501,16 +534,8 @@ export function planProviderUpdate(snapshot: ConfigSnapshot, rawDraft: unknown):
     throw new ConfigServiceError('invalid_request', 'models.json 不得包含 ! 开头的命令式取值');
   }
 
-  let envText = snapshot.envText;
-  // reference 模式带新值：写入 .env（不写空值）。
-  if (mode === 'reference' && credentialValue !== undefined && credentialValue !== '') {
-    try {
-      envText = updateDotenv(snapshot.envText, { [credentialVar]: credentialValue }).text;
-    } catch (error) {
-      throw new ConfigServiceError('invalid_request', error instanceof Error ? error.message : '.env 更新失败');
-    }
-  }
-  // 验证结果 .env 可解析
+  const envText = snapshot.envText;
+  // 验证 .env 可解析
   const parsed = parseDotenv(envText);
   if (parsed.errors.length > 0) {
     const first = parsed.errors[0]!;

@@ -545,8 +545,8 @@ export interface ExistingProviderCredential {
  *
  * 规则：
  * - 显式选择（keep/reference/literal）优先；
- * - 填了新密钥：有凭证变量名 → reference（写 $VAR + .env 新值）；否则 literal（仅写 models.json）；
- * - 未填密钥但改了凭证变量名 → reference（并显式确认更换变量）；
+ * - 填了新密钥 → literal（密钥直接写入 models.json，不再写入 .env）；
+ * - 未填密钥但改了凭证变量名 → reference（模型写 $VAR 引用，并显式确认更换变量）；
  * - 均未变化 → 省略。
  */
 export function decideCredentialDraft(input: {
@@ -562,12 +562,7 @@ export function decideCredentialDraft(input: {
   const variable = input.credentialVar.trim();
   const existingRef = input.existing?.kind === 'reference' ? input.existing.variable : undefined;
   if (value !== '') {
-    if (variable !== '') {
-      return {
-        credentialMode: 'reference',
-        ...(existingRef !== undefined && existingRef !== variable ? { confirmCredentialVarChange: true } : {}),
-      };
-    }
+    // 密钥直接保存到 models.json（literal），不再写入 .env。
     return { credentialMode: 'literal' };
   }
   if (variable !== '' && variable !== existingRef) {

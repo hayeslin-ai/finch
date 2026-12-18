@@ -168,20 +168,9 @@ test('新建 provider 默认 reference，生成默认变量名并给出未设置
   }
 });
 
-test('reference 带新值写入 .env；literal 只写 models.json 且不要求 variable', async () => {
-  const f = await fixture({ providers: {} }, '');
+test('literal 直接写 models.json；reference 不写入 .env 且拒绝新密钥值', async () => {
+  const f = await fixture({ providers: {} }, 'MODEL_API_KEY=old\n');
   try {
-    const refPlan = planProviderUpdate(f.snapshot, {
-      providerId: 'p',
-      baseUrl: 'https://gw.example/v1',
-      api: 'openai-responses',
-      modelId: 'm1',
-      credentialMode: 'reference',
-      credentialVar: 'MY_KEY',
-      credentialValue: 'sk-new-value-1234567890',
-    });
-    assert.match(refPlan.envText, /MY_KEY=sk-new-value-1234567890/);
-
     const litPlan = planProviderUpdate(f.snapshot, {
       providerId: 'p',
       baseUrl: 'https://gw.example/v1',
@@ -192,6 +181,35 @@ test('reference 带新值写入 .env；literal 只写 models.json 且不要求 v
     });
     const parsed = JSON.parse(litPlan.modelsText) as { providers: Record<string, Record<string, unknown>> };
     assert.equal(parsed.providers['p']?.['apiKey'], 'sk-literal-new-1234567890');
+    assert.equal(litPlan.envText, f.snapshot.envText, 'literal 模式不得修改 .env');
+
+    // reference 模式不再写入 .env；显式提交密钥值必须拒绝并提示使用 literal。
+    assert.throws(
+      () =>
+        planProviderUpdate(f.snapshot, {
+          providerId: 'p',
+          baseUrl: 'https://gw.example/v1',
+          api: 'openai-responses',
+          modelId: 'm1',
+          credentialMode: 'reference',
+          credentialVar: 'MY_KEY',
+          credentialValue: 'sk-new-value-1234567890',
+        }),
+      (error: unknown) => error instanceof ConfigServiceError && error.code === 'invalid_request',
+    );
+
+    const refPlan = planProviderUpdate(f.snapshot, {
+      providerId: 'p',
+      baseUrl: 'https://gw.example/v1',
+      api: 'openai-responses',
+      modelId: 'm1',
+      credentialMode: 'reference',
+      credentialVar: 'MY_KEY',
+    });
+    const refParsed = JSON.parse(refPlan.modelsText) as { providers: Record<string, Record<string, unknown>> };
+    assert.equal(refParsed.providers['p']?.['apiKey'], '$MY_KEY');
+    assert.equal(refPlan.envText, f.snapshot.envText, 'reference 模式不得修改 .env');
+    assert.match(refPlan.warning ?? '', /MY_KEY/);
   } finally {
     await f.cleanup();
   }
@@ -291,10 +309,45 @@ test('reference 更换已有变量必须显式确认', async () => {
       credentialMode: 'reference',
       credentialVar: 'OTHER_VAR',
       confirmCredentialVarChange: true,
-      credentialValue: 'value-for-other-var',
     });
     assert.match(ok.modelsText, /\$OTHER_VAR/);
-    assert.match(ok.envText, /OTHER_VAR=value-for-other-var/);
+    assert.equal(ok.envText, f.snapshot.envText, 'reference 模式不得修改 .env');
+  } finally {
+    await f.cleanup();
+  }
+});
+
+
+test('安全视图 remoteStatus 反映远程八键缺失与非法值', async () => {
+  const f = await fixture(
+    { providers: { p: { baseUrl: 'https://gw.example/v1', api: 'openai-responses', apiKey: 'k', models: [{ id: 'm' }] } } },
+    'JUMP_HOST=not-an-ip\nJUMP_PORT=22\n',
+  );
+  try {
+    const view = buildConfigView(f.snapshot);
+    assert.equal(view.remoteStatus.available, false);
+    assert.ok(view.remoteStatus.missing.includes('JUMP_USER'));
+    assert.ok(view.remoteStatus.issues.some((issue) => issue.key === 'JUMP_HOST'));
+
+    const complete = await fixture(
+      { providers: { p: { baseUrl: 'https://gw.example/v1', api: 'openai-responses', apiKey: 'k', models: [{ id: 'm' }] } } },
+      [
+        'JUMP_HOST=198.51.100.10',
+        'JUMP_PORT=22',
+        'JUMP_USER=operator',
+        'JUMP_PASSWORD=fake',
+        'MFA_SECRET=fake',
+        'APP_GROUP=appgroup',
+        'APP_USER=app',
+        'LOG_DIR=~/logs',
+        '',
+      ].join('\n'),
+    );
+    try {
+      assert.equal(buildConfigView(complete.snapshot).remoteStatus.available, true);
+    } finally {
+      await complete.cleanup();
+    }
   } finally {
     await f.cleanup();
   }

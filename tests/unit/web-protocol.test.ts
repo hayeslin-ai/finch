@@ -71,17 +71,15 @@ test('decideCredentialDraft：填新密钥自动推导 reference/literal，未�
     decideCredentialDraft({ explicitMode: 'keep', credentialValue: 'x', credentialVar: '', existing: literalProvider }),
     { credentialMode: 'keep' },
   );
-  // 填了新密钥且有变量名 → reference（同变量无需确认）
+  // 填了新密钥 → 一律 literal（直接写入 models.json，不再写入 .env）
   assert.deepEqual(
     decideCredentialDraft({ explicitMode: '', credentialValue: 'sk-new', credentialVar: 'MODEL_API_KEY', existing: refProvider }),
-    { credentialMode: 'reference' },
+    { credentialMode: 'literal' },
   );
-  // 填了新密钥且更换变量名 → reference + 显式确认
   assert.deepEqual(
     decideCredentialDraft({ explicitMode: '', credentialValue: 'sk-new', credentialVar: 'OTHER_KEY', existing: refProvider }),
-    { credentialMode: 'reference', confirmCredentialVarChange: true },
+    { credentialMode: 'literal' },
   );
-  // 填了新密钥但无变量名 → literal
   assert.deepEqual(
     decideCredentialDraft({ explicitMode: '', credentialValue: 'sk-new', credentialVar: '', existing: refProvider }),
     { credentialMode: 'literal' },

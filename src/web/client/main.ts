@@ -87,6 +87,7 @@ interface BootstrapResponse {
   config: {
     revision: string;
     remote: Record<string, { configured: boolean; value?: string }>;
+    remoteStatus: { available: boolean; missing: string[]; issues: Array<{ key: string; reason: string }> };
     limits: Record<string, number>;
     providers: Array<{
       providerId: string;
@@ -139,57 +140,23 @@ const state = {
   activeSessionIds: new Set<string>(),
   /** 当前会话进行中的 turnId（用于“停止生成”目标化 abort，D3）。 */
   currentTurnId: undefined as string | undefined,
-  warnings: [] as WarningToast[],
+  hint: '',
   inputBusy: false,
   /** 后端服务已停止/正在关闭：禁用输入框与发送按钮，提示重新启动。 */
   serverDown: false,
   view: 'chat' as 'chat' | 'empty' | 'config' | 'knowledge' | 'workspace',
 };
 
-/** 顶部告警提示（toast 语义）：15 秒自动消失；点击“忽略”立即消失。 */
-interface WarningToast {
-  readonly id: number;
-  readonly text: string;
-  timer: number;
-}
-
-const WARNING_TTL_MS = 15_000;
-let warningSequence = 0;
-
-/** 展示一条告警：同文案已存在时重置其 15 秒计时并移到末尾，避免重复堆叠。 */
+/** 行内提示：显示在输入区下方，不弹出横幅、不自动消失。 */
 function showWarning(text: string): void {
-  const existing = state.warnings.find((item) => item.text === text);
-  if (existing !== undefined) {
-    // 同文案重复触发：不堆叠，重置 15 秒自动消失计时。
-    clearTimeout(existing.timer);
-    existing.timer = setTimeout(() => dismissWarning(existing.id), WARNING_TTL_MS);
-    renderBanner();
-    return;
-  }
-  const id = ++warningSequence;
-  const toast: WarningToast = { id, text, timer: setTimeout(() => dismissWarning(id), WARNING_TTL_MS) };
-  state.warnings.push(toast);
-  renderBanner();
+  state.hint = text;
+  renderHint();
 }
 
-/** 立即移除指定告警（点击“忽略”或 15 秒到期）。 */
-function dismissWarning(id: number): void {
-  const index = state.warnings.findIndex((item) => item.id === id);
-  if (index < 0) return;
-  const [removed] = state.warnings.splice(index, 1);
-  if (removed !== undefined) clearTimeout(removed.timer);
-  renderBanner();
-}
-
-/** 按文案条件移除告警（服务停止/恢复时清理“finch web 服务”类提示）。 */
-function clearWarningsBy(predicate: (text: string) => boolean): void {
-  state.warnings = state.warnings.filter((item) => {
-    if (predicate(item.text)) {
-      clearTimeout(item.timer);
-      return false;
-    }
-    return true;
-  });
+function clearHint(): void {
+  if (state.hint === '') return;
+  state.hint = '';
+  renderHint();
 }
 
 function el<K extends keyof HTMLElementTagNameMap>(
@@ -307,14 +274,13 @@ async function handleResponse<T>(response: Response): Promise<T> {
   return (await response.json()) as T;
 }
 
-/** 标记后端已停止：禁用输入框/发送按钮并展示不可关闭的横幅。 */
+/** 标记后端已停止：禁用输入框/发送按钮并在输入区下方显示行内提示。 */
 function markServerDown(reason: string): void {
   if (state.serverDown) return;
   state.serverDown = true;
   streamAbort?.abort();
-  clearWarningsBy((text) => text.includes('finch web 服务'));
-  showWarning(reason);
-  renderBanner();
+  state.hint = reason;
+  renderHint();
   renderComposer();
   renderHeader();
 }
@@ -323,8 +289,8 @@ function markServerDown(reason: string): void {
 function markServerUp(): void {
   if (!state.serverDown) return;
   state.serverDown = false;
-  clearWarningsBy((text) => text.includes('finch web 服务'));
-  renderBanner();
+  if (state.hint.includes('finch web 服务')) state.hint = '';
+  renderHint();
   renderComposer();
   renderHeader();
 }
@@ -631,7 +597,7 @@ function applySessionEvent(event: SessionEvent): void {
     case 'warning': {
       if (isForSelected(event)) {
         showWarning(event.message);
-        renderBanner();
+        renderHint();
       }
       return;
     }
@@ -659,7 +625,7 @@ function showAuthError(): void {
 }
 
 function renderAll(): void {
-  renderBanner();
+  renderHint();
   renderSidebar();
   renderHeader();
   renderThread();
@@ -667,35 +633,16 @@ function renderAll(): void {
   renderDialogs();
 }
 
-function renderBanner(): void {
-  const container = document.getElementById('banner');
+function renderHint(): void {
+  const container = document.getElementById('composer-hint');
   if (container === null) return;
   clear(container);
-  if (state.serverDown) {
-    container.append(
-      el(
-        'div',
-        { className: 'banner warning down' },
-        el('span', { text: 'finch web 服务已停止：输入框已禁用。重新运行 finch web start，再执行 finch web open 获取新入口。' }),
-      ),
-    );
-  }
-  if (state.warnings.length > 0) {
-    const last = state.warnings.slice(-3);
-    for (const warning of last) {
-      container.append(
-        el(
-          'div',
-          { className: 'banner warning' },
-          el('span', { text: warning.text }),
-          el('button', {
-            className: 'ghost',
-            text: '忽略',
-            onClick: () => dismissWarning(warning.id),
-          }),
-        ),
-      );
-    }
+  const text = state.serverDown
+    ? 'finch web 服务已停止：输入框已禁用。重新运行 finch web start，再执行 finch web open 获取新入口。'
+    : state.hint;
+  container.hidden = text === '';
+  if (text !== '') {
+    container.textContent = text;
   }
 }
 
@@ -804,6 +751,26 @@ function renderHeader(): void {
         el('span', { className: 'chip', text: modelLabel }),
         el('span', { className: 'chip', text: `查询 ${String(budget.queriesUsed)}/${String(budget.maxQueries)}` }),
         el('span', { className: 'chip', text: `预算已用 ${String(consumedPct)}%` }),
+        (() => {
+          const remote = state.bootstrap?.config.remoteStatus;
+          if (remote === undefined) return undefined;
+          if (remote.available) {
+            return el('span', {
+              className: 'chip',
+              text: '远程 可用',
+              title: '远程配置完整（每次远程查询仍需计划确认）',
+            });
+          }
+          const reasons = [
+            ...(remote.missing.length > 0 ? [`缺少：${remote.missing.join('、')}`] : []),
+            ...remote.issues.map((issue) => `${issue.key}：${issue.reason}`),
+          ];
+          return el('span', {
+            className: 'chip warn',
+            text: '远程 不可用',
+            title: reasons.join('；') || '远程配置不完整',
+          });
+        })(),
         meta.truncated ? el('span', { className: 'chip warn', text: '已截断' }) : undefined,
         (() => {
           const runtime = state.bootstrap?.activeRuntimes.find((item) => item.sessionId === meta.sessionId);
@@ -1319,7 +1286,7 @@ async function respondDialog(dialogId: string, payload: Record<string, unknown>)
     renderDialogs();
   } catch (error) {
     showWarning(error instanceof Error ? error.message : '提交失败');
-    renderBanner();
+    renderHint();
   }
 }
 
@@ -1357,7 +1324,7 @@ async function createNewSession(): Promise<void> {
     renderAll();
   } catch (error) {
     showWarning(error instanceof Error ? error.message : '创建会话失败');
-    renderBanner();
+    renderHint();
   }
 }
 
@@ -1386,7 +1353,7 @@ async function sendMessage(): Promise<void> {
   if (text === '') return;
   if (utf8Bytes(text) > 1024 * 1024) {
     showWarning('消息超过 1 MiB 上限');
-    renderBanner();
+    renderHint();
     return;
   }
   // 客户端先提示：已知的内置命令在 Web 不可用，需在 CLI 中使用（服务端仍强制 400）。
@@ -1396,7 +1363,7 @@ async function sendMessage(): Promise<void> {
     const candidate = SLASH_COMMAND_CANDIDATES.find((item) => item.name === name);
     if (candidate !== undefined && !candidate.supported) {
       showWarning(`/${name} 请在 CLI 中使用（Web 仅支持 /remote、/remote-close、/knowledge、/audit）`);
-      renderBanner();
+      renderHint();
       return;
     }
   }
@@ -1405,7 +1372,7 @@ async function sendMessage(): Promise<void> {
     await apiWrite('POST', `/api/sessions/${encodeURIComponent(sessionId)}/message`, { text });
   } catch (error) {
     showWarning(error instanceof Error ? error.message : '发送失败');
-    renderBanner();
+    renderHint();
   }
 }
 
@@ -1419,7 +1386,7 @@ async function stopGeneration(): Promise<void> {
     await apiWrite('POST', `/api/sessions/${encodeURIComponent(sessionId)}/abort`, { turnId });
   } catch (error) {
     showWarning(error instanceof Error ? error.message : '停止失败');
-    renderBanner();
+    renderHint();
   }
 }
 
@@ -1433,7 +1400,7 @@ async function renameCurrent(): Promise<void> {
     await refreshBootstrap();
   } catch (error) {
     showWarning(error instanceof Error ? error.message : '重命名失败');
-    renderBanner();
+    renderHint();
   }
 }
 
@@ -1450,7 +1417,7 @@ async function deleteCurrent(): Promise<void> {
     await refreshBootstrap();
   } catch (error) {
     showWarning(error instanceof Error ? error.message : '删除失败');
-    renderBanner();
+    renderHint();
   }
 }
 
@@ -1573,7 +1540,7 @@ function openConfig(): void {
     // 3) 凭证变量名
     const credentialVarInput = el('input', {
       type: 'text',
-      placeholder: 'MODEL_API_KEY',
+      placeholder: 'MODEL_API_KEY（可选，reference 模式使用）',
       'aria-label': '凭证变量名',
     }) as HTMLInputElement;
     fields['credentialVar'] = credentialVarInput;
@@ -1582,7 +1549,7 @@ function openConfig(): void {
     // 4) 密钥
     const credentialValueInput = el('input', {
       type: 'password',
-      placeholder: '输入密钥（literal 模式保存到 models.json；reference 模式写入 .env）',
+      placeholder: '输入密钥（直接保存到 models.json）',
       'aria-label': '密钥',
       autocomplete: 'off',
     }) as HTMLInputElement;
@@ -1637,8 +1604,8 @@ function openConfig(): void {
     const MODE_LABELS: ReadonlyArray<readonly [string, string]> = [
       ['', '自动推导（默认）'],
       ['keep', 'keep（保留原凭证，不改 apiKey）'],
-      ['reference', 'reference（模型写 $变量引用，密钥写入 .env）'],
-      ['literal', 'literal（密钥字面量写入 models.json）'],
+      ['reference', 'reference（模型写 $变量引用）'],
+      ['literal', 'literal（密钥直接写入 models.json）'],
     ];
     for (const [mode, label] of MODE_LABELS) {
       modeSelect.append(el('option', { value: mode, text: label }));
@@ -1795,6 +1762,11 @@ function openConfig(): void {
       });
       if (decision.credentialMode !== undefined) providerDraft['credentialMode'] = decision.credentialMode;
       if (decision.confirmCredentialVarChange === true) providerDraft['confirmCredentialVarChange'] = true;
+      if (decision.credentialMode === 'literal') {
+        // literal 模式密钥直接写入 models.json，不接受 credentialVar。
+        delete providerDraft['credentialVar'];
+        delete providerDraft['confirmCredentialVarChange'];
+      }
       return providerDraft;
     };
 
@@ -1919,6 +1891,20 @@ function openConfig(): void {
   makeTab('远程', () => {
     const panel = el('div', { className: 'panel' });
     panel.append(el('h3', { text: '堡垒机与远程配置（.env）' }));
+    const remoteStatus = config.remoteStatus;
+    panel.append(
+      el(
+        'div',
+        { className: `config-item ${remoteStatus.available ? '' : 'remote-unavailable'}` },
+        el('b', { text: remoteStatus.available ? '远程：可用' : '远程：不可用' }),
+        remoteStatus.available
+          ? el('div', { className: 'muted small', text: '远程配置完整；每次查询仍需计划确认。' })
+          : el('div', { className: 'muted small', text: [
+              ...(remoteStatus.missing.length > 0 ? [`缺少：${remoteStatus.missing.join('、')}`] : []),
+              ...remoteStatus.issues.map((issue) => `${issue.key}：${issue.reason}`),
+            ].join('；') || '远程配置不完整' }),
+      ),
+    );
     const inputs: Record<string, HTMLInputElement> = {};
     for (const key of ['JUMP_HOST', 'JUMP_PORT', 'JUMP_USER', 'APP_GROUP', 'APP_USER', 'LOG_DIR', 'JUMP_PASSWORD', 'MFA_SECRET']) {
       const current = config.remote[key];
@@ -2002,7 +1988,7 @@ function openConfig(): void {
                   revision: 0,
                 }).then(refreshBootstrap).catch((error: unknown) => {
                   showWarning(error instanceof Error ? error.message : '关联失败');
-                  renderBanner();
+                  renderHint();
                 });
               },
             }),
@@ -2018,7 +2004,7 @@ function openConfig(): void {
                   revision: bound.revision,
                 }).then(refreshBootstrap).catch((error: unknown) => {
                   showWarning(error instanceof Error ? error.message : '解除失败');
-                  renderBanner();
+                  renderHint();
                 });
               },
             }),
@@ -2056,11 +2042,11 @@ async function saveConfig(method: string, path: string, body: Record<string, unk
     const drawer = document.getElementById('drawer');
     if (drawer?.classList.contains('open')) openConfig();
     showWarning('配置已保存（新会话生效）');
-    renderBanner();
+    renderHint();
   } catch (error) {
     const message = error instanceof ApiError ? error.message : '保存失败';
     showWarning(message);
-    renderBanner();
+    renderHint();
   }
 }
 
@@ -2172,9 +2158,9 @@ function mountShell(): void {
       el('aside', { className: 'sidebar', id: 'sidebar' }),
       el('main', { className: 'main' },
         el('header', { className: 'chat-header', id: 'chat-header' }),
-        el('div', { className: 'banner-host', id: 'banner' }),
         el('div', { className: 'thread', id: 'thread' }),
         el('footer', { className: 'composer', id: 'composer' }),
+        el('div', { className: 'composer-hint', id: 'composer-hint', hidden: true }),
       ),
       el('div', { className: 'drawer', id: 'drawer' }),
       el('div', { className: 'dialog-layer', id: 'dialog-layer' }),
