@@ -169,10 +169,17 @@ test('共同锁：第二个持有者等待，释放后可取得', async () => {
     const firstHolding = new Promise<void>((resolve) => {
       releaseFirst = resolve;
     });
+    let signalFirstEntered!: () => void;
+    const firstEntered = new Promise<void>((resolve) => {
+      signalFirstEntered = resolve;
+    });
     const first = withConfigLock(paths, async () => {
+      signalFirstEntered();
       await firstHolding;
       return 'first';
     });
+    // 等待第一个调用真正拿到锁后再发起第二个，避免并发尝试谁先创建锁文件的时序竞争。
+    await firstEntered;
     const second = withConfigLock(paths, async () => {
       secondEntered = true;
       return 'second';
