@@ -1695,24 +1695,20 @@ function openConfig(): void {
       for (const id of fetched) {
         if (seen.has(id)) continue;
         seen.add(id);
-        if (existing.has(id)) {
-          modelSelect.append(el('option', { value: id, text: `${id}（已有，可修改）` }));
-        } else {
-          const option = el('option', {
-            value: `__disabled__${id}`,
-            text: `${id}（不在 models.json，不可新建）`,
-          });
-          option.disabled = true;
-          modelSelect.append(option);
-        }
+        modelSelect.append(
+          el('option', {
+            value: id,
+            text: existing.has(id) ? `${id}（已有，可修改）` : `${id}（上游模型，选择后可修改并保存）`,
+          }),
+        );
       }
       for (const id of existingIds) {
         if (seen.has(id)) continue;
         seen.add(id);
         modelSelect.append(el('option', { value: id, text: `${id}（已有，可修改）` }));
       }
-      modelSelect.disabled = existingIds.length === 0;
-      if (selected !== undefined && existing.has(selected)) {
+      modelSelect.disabled = fetched.length === 0 && existingIds.length === 0;
+      if (selected !== undefined && seen.has(selected)) {
         modelSelect.value = selected;
       }
       void providerId;
@@ -1756,10 +1752,19 @@ function openConfig(): void {
       const value = modelSelect.value;
       if (value === '' || value.startsWith('__disabled__')) return;
       modelIdInput.value = value;
-      if (hasExisting && providerSelect.value !== '') {
+      const provider = config.providers.find((item) => item.providerId === providerSelect.value);
+      const model = provider?.models.find((item) => item.id === value);
+      if (model !== undefined) {
+        // 已有模型：回填其参数供修改。
         fillFromModel(providerSelect.value, value);
       } else {
+        // 上游新模型：允许选择，清空参数由用户填写；保存即修改该 provider 的模型列表。
         modelNameInput.value = '';
+        contextWindowInput.value = '';
+        maxTokensInput.value = '';
+        if (hasExisting) {
+          statusLine.textContent = `已选择上游模型 ${value}：填写上下文窗口/单次输出上限后保存，将修改 ${providerSelect.value} 的模型配置`;
+        }
       }
     });
 
@@ -1798,8 +1803,8 @@ function openConfig(): void {
         );
         if (result.ok) {
           if (hasExisting) {
-            // 已存在模型：上游列表放进下拉框，但仅 models.json 中已有的模型可选（只能修改）；
-            // 其余模型灰显标注“不可新建”。
+            // 已存在模型：上游列表全部放进下拉框供选择；已有模型回填参数，上游新模型可选中后
+            // 填写参数并保存（修改该 provider 的模型配置）。
             const provider = config.providers.find((item) => item.providerId === providerSelect.value);
             const existingIds = provider === undefined ? [] : provider.models.map((model) => model.id);
             replaceModelOptionsForExisting(
@@ -1823,7 +1828,7 @@ function openConfig(): void {
             result.models.length === 0
               ? `连接成功（${String(result.latencyMs)}ms），但上游未返回模型列表`
               : hasExisting
-                ? `连接成功（${String(result.latencyMs)}ms），上游共 ${String(result.models.length)} 个模型，已填入下拉框（仅本地已有模型可修改）`
+                ? `连接成功（${String(result.latencyMs)}ms），上游共 ${String(result.models.length)} 个模型，已填入下拉框（可选择修改）`
                 : `连接成功（${String(result.latencyMs)}ms），获取到 ${String(result.models.length)} 个模型，已填入下拉框`;
         } else {
           statusLine.textContent = `获取失败：${result.error ?? '未知错误'}`;
