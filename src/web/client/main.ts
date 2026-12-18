@@ -1564,6 +1564,8 @@ function openConfig(): void {
     }) as HTMLInputElement;
     fields['modelId'] = modelIdInput;
     const modelSelect = el('select', { 'aria-label': '选择模型' }) as HTMLSelectElement;
+    /** 正在编辑的已有模型 ID（覆盖修改目标）；新建场景为空。 */
+    let editingModelId: string | undefined;
     const statusLine = el('div', { className: 'muted small', text: '' });
     const fetchButton = el('button', {
       className: 'btn',
@@ -1636,6 +1638,7 @@ function openConfig(): void {
       const provider = config.providers.find((item) => item.providerId === providerId);
       const model = provider?.models.find((item) => item.id === modelId);
       if (model === undefined) return;
+      editingModelId = model.id;
       modelIdInput.value = model.id;
       modelNameInput.value = model.name ?? '';
       contextWindowInput.value = model.contextWindow === undefined ? '' : String(model.contextWindow);
@@ -1697,6 +1700,7 @@ function openConfig(): void {
         modelSelect.append(el('option', { value: '', text: '（获取模型后在此选择）' }));
         modelIdInput.readOnly = false;
         providerInput.readOnly = false;
+        editingModelId = undefined;
         statusLine.textContent = '';
         return;
       }
@@ -1715,6 +1719,7 @@ function openConfig(): void {
         replaceModelOptionsForExisting(provider.providerId, existingIds, [], auto);
         fillFromModel(provider.providerId, auto);
       } else {
+        editingModelId = undefined;
         replaceModelOptions([]);
         modelSelect.append(el('option', { value: '', text: '（无模型）' }));
       }
@@ -1732,12 +1737,14 @@ function openConfig(): void {
         // 已有模型：回填其参数供修改。
         fillFromModel(providerSelect.value, value);
       } else {
-        // 上游新模型：允许选择，清空参数由用户填写；保存即修改该 provider 的模型列表。
-        modelNameInput.value = '';
+        // 上游新模型：覆盖修改当前编辑目标的 id/name（不新增模型对象）；
+        // 清空名称/上下文窗口/输出上限由用户填写。
+        modelNameInput.value = value;
         contextWindowInput.value = '';
         maxTokensInput.value = '';
         if (hasExisting) {
-          statusLine.textContent = `已选择上游模型 ${value}：填写上下文窗口/单次输出上限后保存，将修改 ${providerSelect.value} 的模型配置`;
+          const target = editingModelId === undefined ? '已有模型' : editingModelId;
+          statusLine.textContent = `已选择上游模型 ${value}：保存将把已有模型 ${target} 覆盖修改为该 ID（不新增模型对象）`;
         }
       }
     });
@@ -1766,6 +1773,10 @@ function openConfig(): void {
         // literal 模式密钥直接写入 models.json，不接受 credentialVar。
         delete providerDraft['credentialVar'];
         delete providerDraft['confirmCredentialVarChange'];
+      }
+      if (existingProvider !== undefined && editingModelId !== undefined) {
+        // 修改已有模型：指定覆盖目标，服务端原地覆盖该模型对象的 id/name 等字段，不新增模型对象。
+        providerDraft['originalModelId'] = editingModelId;
       }
       return providerDraft;
     };

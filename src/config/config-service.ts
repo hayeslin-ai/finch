@@ -367,6 +367,7 @@ export function planProviderUpdate(snapshot: ConfigSnapshot, rawDraft: unknown):
   const api = str('api').trim();
   const modelId = str('modelId').trim();
   const modelName = str('modelName').trim() === '' ? modelId : str('modelName').trim();
+  const originalModelIdRaw = str('originalModelId').trim();
   const credentialVarRaw = str('credentialVar').trim();
   const credentialModeRaw = input['credentialMode'];
   if (
@@ -401,6 +402,30 @@ export function planProviderUpdate(snapshot: ConfigSnapshot, rawDraft: unknown):
   const existingRaw = document.providers[providerId];
   const exists = typeof existingRaw === 'object' && existingRaw !== null && !Array.isArray(existingRaw);
   const existing = exists ? (existingRaw as Record<string, unknown>) : {};
+
+  // 编辑已有模型：originalModelId 必须指向该 provider 下真实存在的模型条目；
+  // 覆盖修改其 id/name 等字段，不新增模型对象。
+  const existingModels = exists && Array.isArray(existing['models']) ? (existing['models'] as unknown[]) : [];
+  const modelIdOf = (item: unknown): string | undefined =>
+    typeof item === 'object' && item !== null ? (item as { id?: unknown }).id as string | undefined : undefined;
+  if (originalModelIdRaw !== '') {
+    if (!exists) {
+      throw new ConfigServiceError('invalid_request', 'originalModelId 只能用于已存在的 provider', {
+        field: 'originalModelId',
+      });
+    }
+    if (!existingModels.some((item) => modelIdOf(item) === originalModelIdRaw)) {
+      throw new ConfigServiceError('invalid_request', `待修改的模型不存在：${originalModelIdRaw}`, {
+        field: 'originalModelId',
+      });
+    }
+    if (
+      modelId !== originalModelIdRaw &&
+      existingModels.some((item) => modelIdOf(item) === modelId)
+    ) {
+      throw new ConfigServiceError('invalid_request', `模型 ID 已存在：${modelId}`, { field: 'modelId' });
+    }
+  }
 
   let mode: CredentialMode;
   if (credentialMode !== undefined) {
@@ -502,6 +527,7 @@ export function planProviderUpdate(snapshot: ConfigSnapshot, rawDraft: unknown):
     api,
     modelId,
     modelName,
+    ...(originalModelIdRaw === '' ? {} : { originalModelId: originalModelIdRaw }),
     credentialMode: mode,
     ...(credentialVar === '' ? {} : { credentialVar }),
     ...(credentialValue === undefined ? {} : { credentialValue }),

@@ -352,3 +352,154 @@ test('安全视图 remoteStatus 反映远程八键缺失与非法值', async () 
     await f.cleanup();
   }
 });
+
+test('编辑已有模型：originalModelId 原地覆盖 id/name 等字段，不新增模型对象且保留额外字段', async () => {
+  const f = await fixture({
+    providers: {
+      mine: {
+        baseUrl: 'https://gw.example/v1',
+        api: 'openai-responses',
+        apiKey: 'sk-literal-existing-key',
+        models: [
+          {
+            id: 'group/md-default',
+            name: 'md-default',
+            input: ['text', 'image'],
+            contextWindow: 1280000,
+            maxTokens: 320000,
+            reasoning: true,
+            thinkingLevelMap: { xhigh: 'xhigh', max: 'max' },
+          },
+          { id: 'group/md-max', name: 'group/md-max' },
+        ],
+      },
+    },
+  });
+  try {
+    const plan = planProviderUpdate(f.snapshot, {
+      providerId: 'mine',
+      baseUrl: 'https://gw.example/v1',
+      api: 'openai-responses',
+      modelId: 'group/md-renamed',
+      modelName: 'md-renamed',
+      originalModelId: 'group/md-default',
+      contextWindow: 2000000,
+    });
+    const parsed = JSON.parse(plan.modelsText) as {
+      providers: Record<string, { models: Array<Record<string, unknown>> }>;
+    };
+    const models = parsed.providers['mine']!.models;
+    assert.equal(models.length, 2, '不得新增模型对象');
+    assert.equal(models[0]?.id, 'group/md-renamed', 'id 原地覆盖');
+    assert.equal(models[0]?.name, 'md-renamed', 'name 原地覆盖');
+    assert.equal(models[0]?.['contextWindow'], 2000000);
+    assert.equal(models[0]?.['maxTokens'], 320000, '未提交的 maxTokens 保留原值');
+    assert.deepEqual(models[0]?.['input'], ['text', 'image'], '额外字段保留');
+    assert.equal(models[0]?.['reasoning'], true);
+    assert.deepEqual(models[0]?.['thinkingLevelMap'], { xhigh: 'xhigh', max: 'max' });
+    assert.equal(models[1]?.id, 'group/md-max', '其他模型不受影响');
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('originalModelId 不存在、重命名为已存在模型 ID 或用于未创建 provider：拒绝', async () => {
+  const f = await fixture(LITERAL_MODELS);
+  try {
+    assert.throws(
+      () =>
+        planProviderUpdate(f.snapshot, {
+          providerId: 'mine',
+          baseUrl: 'https://gw.example/v1',
+          api: 'openai-responses',
+          modelId: 'm2',
+          originalModelId: 'not-a-model',
+        }),
+      (error: unknown) => error instanceof ConfigServiceError && error.code === 'invalid_request',
+    );
+    // 添加第二个模型后，把 m1 改名成已存在的 m2 → 拒绝（避免重复模型 ID）。
+    const added = planProviderUpdate(f.snapshot, {
+      providerId: 'mine',
+      baseUrl: 'https://gw.example/v1',
+      api: 'openai-responses',
+      modelId: 'm2',
+      originalModelId: 'm1',
+      credentialMode: 'keep',
+    });
+    const addedDoc = JSON.parse(added.modelsText) as { providers: Record<string, { models: Array<{ id: string }> }> };
+    assert.equal(addedDoc.providers['mine']?.models.length, 1, '覆盖 m1 为 m2 仍只有一个模型对象');
+    assert.equal(addedDoc.providers['mine']?.models[0]?.id, 'm2');
+
+    const snapshot2 = {
+      ...f.snapshot,
+      modelsText: added.modelsText,
+    };
+    assert.throws(
+      () =>
+        planProviderUpdate(snapshot2, {
+          providerId: 'mine',
+          baseUrl: 'https://gw.example/v1',
+          api: 'openai-responses',
+          modelId: 'm2',
+          originalModelId: 'm1',
+        }),
+      (error: unknown) => error instanceof ConfigServiceError && error.code === 'invalid_request',
+    );
+    assert.throws(
+      () =>
+        planProviderUpdate(f.snapshot, {
+          providerId: 'newprov',
+          baseUrl: 'https://gw.example/v1',
+          api: 'openai-responses',
+          modelId: 'm1',
+          originalModelId: 'm1',
+        }),
+      (error: unknown) => error instanceof ConfigServiceError && error.code === 'invalid_request',
+    );
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('把模型重命名为同一 provider 内另一个已存在的模型 ID：拒绝', async () => {
+  const f = await fixture({
+    providers: {
+      mine: {
+        baseUrl: 'https://gw.example/v1',
+        api: 'openai-responses',
+        apiKey: 'k',
+        models: [
+          { id: 'm1', name: 'm1' },
+          { id: 'm2', name: 'm2' },
+        ],
+      },
+    },
+  });
+  try {
+    assert.throws(
+      () =>
+        planProviderUpdate(f.snapshot, {
+          providerId: 'mine',
+          baseUrl: 'https://gw.example/v1',
+          api: 'openai-responses',
+          modelId: 'm2',
+          originalModelId: 'm1',
+        }),
+      (error: unknown) => error instanceof ConfigServiceError && error.code === 'invalid_request',
+    );
+    // 仅修改名称（ID 不变）合法。
+    const ok = planProviderUpdate(f.snapshot, {
+      providerId: 'mine',
+      baseUrl: 'https://gw.example/v1',
+      api: 'openai-responses',
+      modelId: 'm1',
+      modelName: '新名称',
+      originalModelId: 'm1',
+    });
+    const parsed = JSON.parse(ok.modelsText) as { providers: Record<string, { models: Array<{ id: string; name: string }> }> };
+    assert.equal(parsed.providers['mine']?.models.length, 2);
+    assert.equal(parsed.providers['mine']?.models[0]?.name, '新名称');
+  } finally {
+    await f.cleanup();
+  }
+});

@@ -23,6 +23,12 @@ export interface ProviderDraft {
   readonly api: string;
   readonly modelId: string;
   readonly modelName: string;
+  /**
+   * 正在编辑的已有模型 ID（覆盖修改目标）。
+   * 提供时在该 provider 的 models 中按此 ID 定位原有模型条目并原地覆盖 id/name 等字段，
+   * 不新增模型对象；未提供时按 modelId 匹配（已有则合并、不存在则追加）。
+   */
+  readonly originalModelId?: string;
   /** 凭证变量名，例如 MODEL_API_KEY；写入为 `$NAME`。keep/literal 模式可省略。 */
   readonly credentialVar?: string;
   /** 凭证模式；省略按 D8 规则推导。 */
@@ -128,11 +134,24 @@ export function upsertProvider(document: ModelsDocument, draft: ProviderDraft): 
     modelEntry['maxTokens'] = draft.maxTokens;
   }
 
-  const modelIndex = models.findIndex(
-    (item) => typeof item === 'object' && item !== null && (item as { id?: unknown }).id === draft.modelId,
-  );
+  // 覆盖修改目标：优先按 originalModelId 定位原有模型条目并原地覆盖其 id/name 等字段，
+  // 不新增模型对象（保留 input/reasoning/thinkingLevelMap 等用户额外字段）。
+  const originalId =
+    draft.originalModelId !== undefined && draft.originalModelId !== '' ? draft.originalModelId : undefined;
+  let modelIndex = -1;
+  if (originalId !== undefined) {
+    modelIndex = models.findIndex(
+      (item) => typeof item === 'object' && item !== null && (item as { id?: unknown }).id === originalId,
+    );
+  }
+  if (modelIndex < 0) {
+    modelIndex = models.findIndex(
+      (item) => typeof item === 'object' && item !== null && (item as { id?: unknown }).id === draft.modelId,
+    );
+  }
   if (modelIndex >= 0) {
-    // 已存在同一模型：合并字段，保留用户额外配置。
+    // 已存在同一模型（或指定了覆盖目标）：原地合并 id/name 等字段，保留用户额外配置
+    // （input/reasoning/thinkingLevelMap 及未提交的 contextWindow/maxTokens）。
     const current = models[modelIndex] as Record<string, unknown>;
     models[modelIndex] = { ...current, ...modelEntry };
   } else {
