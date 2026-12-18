@@ -286,7 +286,7 @@ export interface ProviderUpdatePlan {
 }
 
 /** 拒绝非回环 HTTP 网关：本地回环之外必须是 https。 */
-function isAllowedGateway(baseUrl: string): boolean {
+export function isAllowedGateway(baseUrl: string): boolean {
   let url: URL;
   try {
     url = new URL(baseUrl);
@@ -533,4 +533,65 @@ function asPositiveInt(value: unknown): number | undefined {
   const numberValue = typeof value === 'number' ? value : Number(value);
   if (!Number.isInteger(numberValue) || numberValue <= 0) return undefined;
   return numberValue;
+}
+
+/**
+ * 生成用于界面展示的 models.json 源码（密钥字段脱敏）。
+ *
+ * WHY：界面需要查看本地 models.json 原文便于核对模型定义；但字面量 apiKey 与
+ * Authorization 类 headers 属于密钥，不能进入浏览器响应（D8/D9）。
+ * `$VAR` 引用名可以展示；字面量值与敏感头值替换为 `***`。
+ * 解析失败时不返回原文本（避免泄露），只返回固定提示。
+ */
+export function redactModelsSource(text: string): { readonly text: string; readonly redacted: boolean } {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return { text: 'models.json 无法解析为 JSON（内容未展示）', redacted: true };
+  }
+  let redacted = false;
+  const walkProvider = (provider: unknown): void => {
+    if (typeof provider !== 'object' || provider === null || Array.isArray(provider)) return;
+    const record = provider as Record<string, unknown>;
+    const apiKey = record['apiKey'];
+    if (typeof apiKey === 'string' && apiKey !== '' && !/^\$\{?[A-Za-z_][A-Za-z0-9_]*\}?$/.test(apiKey)) {
+      record['apiKey'] = '***';
+      redacted = true;
+    }
+    const headers = record['headers'];
+    if (typeof headers === 'object' && headers !== null && !Array.isArray(headers)) {
+      for (const key of Object.keys(headers as Record<string, unknown>)) {
+        if (/(auth|key|token|secret|password)/i.test(key)) {
+          (headers as Record<string, unknown>)[key] = '***';
+          redacted = true;
+        }
+      }
+    }
+  };
+  if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+    const providers = (parsed as Record<string, unknown>)['providers'];
+    if (typeof providers === 'object' && providers !== null && !Array.isArray(providers)) {
+      for (const raw of Object.values(providers as Record<string, unknown>)) {
+        walkProvider(raw);
+      }
+    }
+  }
+  return { text: `${JSON.stringify(parsed, null, 2)}\n`, redacted };
+}
+
+/** 从 models.json 快照解析指定 provider 的凭证值（`$VAR` 查 .env 快照值；字面量原样）。 */
+export function resolveProviderApiKey(snapshot: ConfigSnapshot, providerId: string): string | undefined {
+  const providers = snapshot.modelsDocument['providers'];
+  if (typeof providers !== 'object' || providers === null || Array.isArray(providers)) return undefined;
+  const raw = (providers as Record<string, unknown>)[providerId];
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw)) return undefined;
+  const apiKey = (raw as { apiKey?: unknown }).apiKey;
+  if (typeof apiKey !== 'string' || apiKey === '') return undefined;
+  const reference = credentialRefOf(apiKey);
+  if (reference === undefined) {
+    return apiKey.startsWith('!') ? undefined : apiKey;
+  }
+  const value = (snapshot.values.get(reference) ?? '').trim();
+  return value === '' ? undefined : value;
 }

@@ -227,6 +227,10 @@ export async function createWebServer(options: WebServerOptions): Promise<WebSer
           sendJson(response, 200, await options.routes.knowledgeScopes());
           return;
         }
+        if (pathname === '/api/config/source') {
+          sendJson(response, 200, await options.routes.modelsSource());
+          return;
+        }
         const workspaceSessions = /^\/api\/workspaces\/([^/]+)\/sessions$/.exec(pathname);
         if (workspaceSessions !== null) {
           sendJson(response, 200, await options.routes.listWorkspaceSessions(decodeURIComponent(workspaceSessions[1]!)));
@@ -437,6 +441,15 @@ export async function createWebServer(options: WebServerOptions): Promise<WebSer
           request,
           { method, route: '/api/config/provider', resourceId: '-' },
           async (requestId, body) => options.routes.updateProvider(body, requestId),
+        );
+        sendJson(response, result.status, result.body);
+        return;
+      }
+      if (pathname === '/api/config/fetch-models' && method === 'POST') {
+        const result = await withIdempotency(
+          request,
+          { method, route: '/api/config/fetch-models', resourceId: '-' },
+          async (_requestId, body) => options.routes.fetchModels(body),
         );
         sendJson(response, result.status, result.body);
         return;

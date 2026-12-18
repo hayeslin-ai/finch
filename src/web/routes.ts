@@ -13,7 +13,13 @@ import {
   ConfigServiceError,
   planEnvUpdate,
   planProviderUpdate,
+  redactModelsSource,
 } from '../config/config-service.js';
+import {
+  fetchProviderModels,
+  resolveFetchApiKey,
+  type FetchModelsRequest,
+} from '../config/model-catalog.js';
 import {
   commitConfigUpdate,
   ConfigConflictError,
@@ -820,6 +826,53 @@ export class WebRoutes {
       }
       throw error;
     }
+  }
+
+  /** GET /api/config/source：本地 models.json 源码（字面量密钥脱敏后展示）。 */
+  async modelsSource(): Promise<Record<string, unknown>> {
+    const snapshot = await this.snapshot();
+    const redacted = redactModelsSource(snapshot.modelsText);
+    return { revision: snapshot.revision, text: redacted.text, redacted: redacted.redacted };
+  }
+
+  /** POST /api/config/fetch-models：按表单/已保存凭证拉取上游模型目录（只读外呼）。 */
+  async fetchModels(body: Record<string, unknown>): Promise<{ status: number; body: unknown }> {
+    const baseUrl = typeof body['baseUrl'] === 'string' ? body['baseUrl'].trim() : '';
+    const api = typeof body['api'] === 'string' ? body['api'].trim() : '';
+    if (baseUrl === '') throw new ApiError('invalid_request', { field: 'baseUrl' });
+    if (api === '') throw new ApiError('invalid_request', { field: 'api' });
+    const request: FetchModelsRequest = {
+      baseUrl,
+      api,
+      ...(typeof body['credentialValue'] === 'string' && body['credentialValue'] !== ''
+        ? { credentialValue: body['credentialValue'] }
+        : {}),
+      ...(typeof body['providerId'] === 'string' && body['providerId'] !== ''
+        ? { providerId: body['providerId'] }
+        : {}),
+      ...(typeof body['credentialVar'] === 'string' && body['credentialVar'] !== ''
+        ? { credentialVar: body['credentialVar'] }
+        : {}),
+    };
+    const snapshot = await this.snapshot();
+    const apiKey = resolveFetchApiKey(snapshot, request);
+    if (apiKey === undefined) {
+      throw new ApiError('invalid_request', { field: 'credentialValue' });
+    }
+    const result = await fetchProviderModels(request, apiKey);
+    if (result.error === 'gateway_not_allowed') {
+      throw new ApiError('invalid_request', { field: 'baseUrl' });
+    }
+    return {
+      status: 200,
+      body: {
+        ok: result.ok,
+        models: result.models,
+        latencyMs: result.latencyMs,
+        ...(result.status === undefined ? {} : { status: result.status }),
+        ...(result.error === undefined ? {} : { error: result.error }),
+      },
+    };
   }
 
   // ---------------------------------------------------------------------------

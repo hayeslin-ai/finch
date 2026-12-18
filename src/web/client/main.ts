@@ -1517,107 +1517,270 @@ function openConfig(): void {
         ),
       );
     }
+    panel.append(el('h4', { text: '新增 / 编辑提供商' }));
 
     const form = el('div', { className: 'config-form' });
     const fields: Record<string, HTMLInputElement> = {};
-    const fieldDefs: ReadonlyArray<readonly [string, string, string, 'text' | 'password' | 'number']> = [
-      ['providerId', 'provider 名称', 'myprovider', 'text'],
-      ['baseUrl', 'baseUrl', 'https://…/v1', 'text'],
-      ['api', 'api 协议', 'openai-responses', 'text'],
-      ['modelId', '模型 ID', 'group/model', 'text'],
-      ['modelName', '模型显示名', '模型显示名', 'text'],
-      ['contextWindow', '上下文窗口（可选）', '128000', 'number'],
-      ['maxTokens', '单次输出上限（可选）', '16384', 'number'],
-      ['credentialVar', '凭证变量名（reference 模式）', 'MODEL_API_KEY', 'text'],
-      ['credentialValue', '凭证值（literal 模式或写入 .env）', '凭证值', 'password'],
-    ];
-    for (const [key, label, placeholder, type] of fieldDefs) {
-      const input = el('input', { type, placeholder, 'aria-label': label });
-      fields[key] = input;
-      form.append(el('label', { className: 'field' }, el('span', { text: label }), input));
-    }
-    const modeSelect = el('select', {});
-    for (const mode of ['', 'keep', 'reference', 'literal']) {
-      modeSelect.append(el('option', { value: mode, text: mode === '' ? '自动推导（默认）' : mode }));
-    }
-    form.append(el('label', { className: 'field' }, el('span', { text: 'credentialMode' }), modeSelect));
+    let modelSelect: HTMLSelectElement | undefined;
 
-    // 从 models.json 已有条目选择并回填编辑；也可选“新建 provider”留空。
-    const providerSelect = el('select', {});
+    // 1) 提供商
+    const providerSelect = el('select', {}) as HTMLSelectElement;
     providerSelect.append(el('option', { value: '', text: '新建 provider' }));
     for (const provider of config.providers) {
       providerSelect.append(el('option', { value: provider.providerId, text: provider.providerId }));
     }
-    const modelSelect = el('select', {});
-    const fillFromProvider = (providerId: string): void => {
-      const provider = config.providers.find((item) => item.providerId === providerId);
-      clear(modelSelect);
-      for (const [key, input] of Object.entries(fields)) {
-        input.value = '';
-      }
-      if (provider === undefined) {
-        modelSelect.append(el('option', { value: '', text: '（新模型）' }));
-        modelSelect.disabled = true;
-        return;
-      }
-      fields['providerId']!.value = provider.providerId;
-      fields['baseUrl']!.value = provider.baseUrl;
-      fields['api']!.value = provider.api;
-      if (provider.credential.kind === 'reference') {
-        fields['credentialVar']!.value = provider.credential.variable;
-      }
-      modelSelect.disabled = provider.models.length === 0;
-      if (provider.models.length === 0) {
-        modelSelect.append(el('option', { value: '', text: '（无模型）' }));
-        return;
-      }
-      for (const model of provider.models) {
-        modelSelect.append(el('option', { value: model.id, text: model.id }));
-      }
-      fillFromModel(provider.providerId, provider.models[0]!.id);
-    };
+    const providerInput = el('input', {
+      type: 'text',
+      placeholder: 'myprovider',
+      'aria-label': '提供商',
+    }) as HTMLInputElement;
+    fields['providerId'] = providerInput;
+    form.append(
+      el('label', { className: 'field' }, el('span', { text: '提供商（选择已有 provider 编辑，或填写新名称）' }), providerSelect),
+      el('label', { className: 'field' }, el('span', { text: '提供商' }), providerInput),
+    );
+
+    // 2) API 协议 + baseUrl（同一行）
+    const apiInput = el('input', { type: 'text', placeholder: 'openai-responses', 'aria-label': 'API 协议' }) as HTMLInputElement;
+    const baseUrlInput = el('input', { type: 'text', placeholder: 'https://…/v1', 'aria-label': 'baseUrl' }) as HTMLInputElement;
+    fields['api'] = apiInput;
+    fields['baseUrl'] = baseUrlInput;
+    form.append(
+      el(
+        'div',
+        { className: 'field-row' },
+        el('label', { className: 'field grow-1' }, el('span', { text: 'API 协议' }), apiInput),
+        el('label', { className: 'field grow-2' }, el('span', { text: 'baseUrl' }), baseUrlInput),
+      ),
+    );
+
+    // 3) 凭证变量名
+    const credentialVarInput = el('input', {
+      type: 'text',
+      placeholder: 'MODEL_API_KEY',
+      'aria-label': '凭证变量名',
+    }) as HTMLInputElement;
+    fields['credentialVar'] = credentialVarInput;
+    form.append(el('label', { className: 'field' }, el('span', { text: '凭证变量名' }), credentialVarInput));
+
+    // 4) 密钥
+    const credentialValueInput = el('input', {
+      type: 'password',
+      placeholder: '输入密钥（literal 模式保存到 models.json；reference 模式写入 .env）',
+      'aria-label': '密钥',
+      autocomplete: 'off',
+    }) as HTMLInputElement;
+    fields['credentialValue'] = credentialValueInput;
+    form.append(el('label', { className: 'field' }, el('span', { text: '密钥' }), credentialValueInput));
+
+    // 5) 模型 ID + 获取模型按钮
+    const modelIdInput = el('input', {
+      type: 'text',
+      placeholder: 'group/model',
+      'aria-label': '模型 ID',
+      list: 'model-id-candidates',
+    }) as HTMLInputElement;
+    const datalist = el('datalist', { id: 'model-id-candidates' });
+    fields['modelId'] = modelIdInput;
+    const statusLine = el('div', { className: 'muted small', text: '' });
+    const fetchButton = el('button', {
+      className: 'btn',
+      text: '获取模型',
+      onClick: () => {
+        void fetchModelsForForm();
+      },
+    });
+    form.append(
+      el(
+        'label',
+        { className: 'field' },
+        el('span', { text: '模型 ID' }),
+        el('div', { className: 'field-row' }, el('div', { className: 'grow-2' }, modelIdInput), fetchButton),
+        datalist,
+        statusLine,
+      ),
+    );
+
+    // 6) 上下文窗口 / 7) 单次输出上限
+    const contextWindowInput = el('input', { type: 'number', placeholder: '128000', 'aria-label': '上下文窗口' }) as HTMLInputElement;
+    const maxTokensInput = el('input', { type: 'number', placeholder: '16384', 'aria-label': '单次输出上限' }) as HTMLInputElement;
+    fields['contextWindow'] = contextWindowInput;
+    fields['maxTokens'] = maxTokensInput;
+    form.append(
+      el(
+        'div',
+        { className: 'field-row' },
+        el('label', { className: 'field grow-1' }, el('span', { text: '上下文窗口' }), contextWindowInput),
+        el('label', { className: 'field grow-1' }, el('span', { text: '单次输出上限' }), maxTokensInput),
+      ),
+    );
+
+    // 模型显示名与凭证模式收在“更多选项”中：凭证模式决定密钥如何保存。
+    const modelNameInput = el('input', { type: 'text', placeholder: '模型显示名', 'aria-label': '模型显示名' }) as HTMLInputElement;
+    fields['modelName'] = modelNameInput;
+    const modeSelect = el('select', {}) as HTMLSelectElement;
+    for (const mode of ['', 'keep', 'reference', 'literal']) {
+      modeSelect.append(el('option', { value: mode, text: mode === '' ? '自动推导（默认）' : mode }));
+    }
+    form.append(
+      el(
+        'details',
+        { className: 'advanced-options' },
+        el('summary', { text: '更多选项（模型显示名、凭证模式）' }),
+        el('label', { className: 'field' }, el('span', { text: '模型显示名（可选）' }), modelNameInput),
+        el('label', { className: 'field' }, el('span', { text: '凭证模式' }), modeSelect),
+      ),
+    );
+
     const fillFromModel = (providerId: string, modelId: string): void => {
       const provider = config.providers.find((item) => item.providerId === providerId);
       const model = provider?.models.find((item) => item.id === modelId);
       if (model === undefined) return;
-      fields['modelId']!.value = model.id;
-      fields['modelName']!.value = model.name ?? '';
-      fields['contextWindow']!.value = model.contextWindow === undefined ? '' : String(model.contextWindow);
-      fields['maxTokens']!.value = model.maxTokens === undefined ? '' : String(model.maxTokens);
+      modelIdInput.value = model.id;
+      modelNameInput.value = model.name ?? '';
+      contextWindowInput.value = model.contextWindow === undefined ? '' : String(model.contextWindow);
+      maxTokensInput.value = model.maxTokens === undefined ? '' : String(model.maxTokens);
+    };
+    const fillFromProvider = (providerId: string): void => {
+      const provider = config.providers.find((item) => item.providerId === providerId);
+      for (const input of Object.values(fields)) input.value = '';
+      clear(datalist);
+      if (modelSelect !== undefined) {
+        modelSelect.remove();
+        modelSelect = undefined;
+      }
+      if (provider === undefined) {
+        statusLine.textContent = '';
+        return;
+      }
+      providerInput.value = provider.providerId;
+      baseUrlInput.value = provider.baseUrl;
+      apiInput.value = provider.api;
+      if (provider.credential.kind === 'reference') {
+        credentialVarInput.value = provider.credential.variable;
+      }
+      if (provider.models.length > 0) {
+        // 已有模型列表作为可选项（不占主布局）：填入首个模型，用户可下拉切换。
+        modelSelect = el('select', { 'aria-label': '选择已有模型' }) as HTMLSelectElement;
+        for (const model of provider.models) {
+          modelSelect.append(el('option', { value: model.id, text: model.id }));
+        }
+        modelSelect.addEventListener('change', () => fillFromModel(provider.providerId, modelSelect!.value));
+        datalist.after(modelSelect);
+        fillFromModel(provider.providerId, provider.models[0]!.id);
+      }
+      statusLine.textContent = '';
     };
     providerSelect.addEventListener('change', () => fillFromProvider(providerSelect.value));
-    modelSelect.addEventListener('change', () => fillFromModel(providerSelect.value, modelSelect.value));
 
-    form.prepend(
-      el('label', { className: 'field' }, el('span', { text: '选择已有 provider（来自 models.json）' }), providerSelect),
-      el('label', { className: 'field' }, el('span', { text: '选择模型' }), modelSelect),
-    );
-    form.append(
-      el('button', {
-        className: 'btn primary',
-        text: '保存 provider',
-        onClick: () => {
-          const providerDraft: Record<string, unknown> = {};
-          for (const [key, input] of Object.entries(fields)) {
-            if (input.value !== '') providerDraft[key] = input.value;
+    const buildDraft = (): Record<string, unknown> => {
+      const providerDraft: Record<string, unknown> = {};
+      for (const [key, input] of Object.entries(fields)) {
+        if (input.value !== '') providerDraft[key] = input.value;
+      }
+      const selectedProvider = providerSelect.value;
+      if (selectedProvider !== '' && providerDraft['providerId'] === undefined) {
+        providerDraft['providerId'] = selectedProvider;
+      }
+      if (modeSelect.value !== '') providerDraft['credentialMode'] = modeSelect.value;
+      return providerDraft;
+    };
+
+    const fetchModelsForForm = async (): Promise<void> => {
+      const baseUrl = baseUrlInput.value.trim();
+      const api = apiInput.value.trim();
+      if (baseUrl === '' || api === '') {
+        statusLine.textContent = '请先填写 API 协议与 baseUrl';
+        return;
+      }
+      statusLine.textContent = '正在获取模型列表…';
+      try {
+        const result = await apiWrite<{ ok: boolean; models: string[]; error?: string; status?: number; latencyMs: number }>(
+          'POST',
+          '/api/config/fetch-models',
+          {
+            baseUrl,
+            api,
+            ...(providerSelect.value === '' ? {} : { providerId: providerSelect.value }),
+            ...(credentialVarInput.value.trim() === '' ? {} : { credentialVar: credentialVarInput.value.trim() }),
+            ...(credentialValueInput.value === '' ? {} : { credentialValue: credentialValueInput.value }),
+          },
+        );
+        clear(datalist);
+        for (const id of result.models) {
+          datalist.append(el('option', { value: id }));
+        }
+        if (result.ok) {
+          if (modelIdInput.value.trim() === '' && result.models.length > 0) {
+            modelIdInput.value = result.models[0]!;
           }
-          if (modeSelect.value !== '') providerDraft['credentialMode'] = modeSelect.value;
-          void saveConfig('PUT', '/api/config/provider', {
-            revision: config.revision,
-            providerDraft,
-          });
-        },
-      }),
+          statusLine.textContent =
+            result.models.length === 0
+              ? `连接成功（${String(result.latencyMs)}ms），但上游未返回模型列表`
+              : `连接成功（${String(result.latencyMs)}ms），获取到 ${String(result.models.length)} 个模型：${result.models.slice(0, 20).join('、')}${result.models.length > 20 ? '…' : ''}`;
+        } else {
+          statusLine.textContent = `获取失败：${result.error ?? '未知错误'}`;
+        }
+      } catch (error) {
+        statusLine.textContent = `获取失败：${error instanceof Error ? error.message : '请求失败'}`;
+      }
+    };
+
+    form.append(
+      el(
+        'div',
+        { className: 'modal-actions' },
+        el('button', {
+          className: 'btn primary',
+          text: '保存提供商',
+          onClick: () => {
+            void saveConfig('PUT', '/api/config/provider', {
+              revision: config.revision,
+              providerDraft: buildDraft(),
+            });
+          },
+        }),
+        el('button', {
+          className: 'btn',
+          text: '测试',
+          onClick: () => {
+            void fetchModelsForForm().then(() => {
+              statusLine.textContent = statusLine.textContent.startsWith('连接成功')
+                ? `测试通过 · ${statusLine.textContent}`
+                : statusLine.textContent;
+            });
+          },
+        }),
+      ),
     );
-    // 打开时默认回填第一个 provider 的模型信息（models.json 有内容时）。
+
     if (config.providers.length > 0) {
       const firstId = config.providers[0]!.providerId;
       providerSelect.value = firstId;
       fillFromProvider(firstId);
-    } else {
-      fillFromProvider('');
     }
     panel.append(form);
+
+    // 本地 models.json 源码（字面量密钥脱敏后展示）。
+    const sourceBlock = el('pre', { className: 'source-view', text: '加载中…' });
+    const refreshSource = async (): Promise<void> => {
+      try {
+        const result = await apiGet<{ text: string; redacted: boolean }>('/api/config/source');
+        sourceBlock.textContent = result.text;
+      } catch {
+        sourceBlock.textContent = 'models.json 读取失败';
+      }
+    };
+    panel.append(
+      el(
+        'div',
+        { className: 'source-head' },
+        el('h4', { text: 'models.json 源码（密钥已脱敏）' }),
+        el('button', { className: 'ghost-btn', text: '刷新', onClick: () => void refreshSource() }),
+      ),
+    );
+    panel.append(sourceBlock);
+    void refreshSource();
     return panel;
   });
 

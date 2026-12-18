@@ -3,6 +3,7 @@
  */
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -224,6 +225,84 @@ test('配置 provider 保存保留字面量凭证；模型失效后 open{model} 
     assert.deepEqual((reopened.body['session'] as { model: unknown }).model, { provider: 'local', modelId: 'm2' });
   } finally {
     await host.shutdown('test');
+    await f.cleanup();
+  }
+});
+
+
+test('GET /api/config/source 返回脱敏源码；POST /api/config/fetch-models 拉取回环上游模型目录', async () => {
+  const f = await fixture();
+  const upstream = createServer((req, res) => {
+    if (req.url === '/v1/models' && req.headers.authorization === 'Bearer sk-form-key') {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ data: [{ id: 'model-x' }, { id: 'model-y' }] }));
+      return;
+    }
+    res.writeHead(401, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ error: 'unauthorized body must not leak' }));
+  });
+  await new Promise<void>((resolve) => upstream.listen(0, '127.0.0.1', () => resolve()));
+  const address = upstream.address();
+  const port = typeof address === 'object' && address !== null ? address.port : 0;
+  const baseUrl = `http://127.0.0.1:${String(port)}/v1`;
+  const host = await startWebHost({ paths: f.paths, port: 0, bootCwd: f.repo, log: () => undefined, spawnWorker: () => new SilentWorker() });
+  try {
+    const base = `http://127.0.0.1:${String(host.port)}`;
+    const auth = { Authorization: `Bearer ${host.token}` };
+    const write = async (p: string, body: unknown): Promise<{ status: number; body: Record<string, unknown> }> => {
+      const response = await fetch(`${base}${p}`, {
+        method: 'POST',
+        headers: { ...auth, 'Content-Type': 'application/json', 'X-Finch-Request': '1', 'Idempotency-Key': newKey() },
+        body: JSON.stringify(body),
+      });
+      return { status: response.status, body: (await response.json()) as Record<string, unknown> };
+    };
+
+    // 源码视图：字面量密钥被脱敏，模型定义可见。
+    const source = await fetch(`${base}/api/config/source`, { headers: auth });
+    assert.equal(source.status, 200);
+    const sourceBody = (await source.json()) as { text: string; redacted: boolean };
+    assert.equal(sourceBody.redacted, true);
+    assert.ok(!sourceBody.text.includes('sk-literal-existing-key'), '字面量密钥不得出现在源码视图');
+    assert.ok(sourceBody.text.includes('m1'));
+
+    // 用表单填入的新密钥拉取上游模型列表。
+    const fetched = await write('/api/config/fetch-models', {
+      baseUrl,
+      api: 'openai-responses',
+      credentialValue: 'sk-form-key',
+    });
+    assert.equal(fetched.status, 200, JSON.stringify(fetched.body));
+    assert.equal(fetched.body['ok'], true);
+    assert.deepEqual(fetched.body['models'], ['model-x', 'model-y']);
+
+    // 密钥错误：返回固定 HTTP 401 错误，不回显上游响应体。
+    const bad = await write('/api/config/fetch-models', {
+      baseUrl,
+      api: 'openai-responses',
+      credentialValue: 'wrong-key',
+    });
+    assert.equal(bad.status, 200);
+    assert.equal(bad.body['ok'], false);
+    assert.equal(bad.body['status'], 401);
+    assert.equal(bad.body['error'], 'HTTP 401');
+    assert.ok(!JSON.stringify(bad.body).includes('must not leak'));
+
+    // 缺密钥且无已保存凭证：400 invalid_request。
+    const noKey = await write('/api/config/fetch-models', { baseUrl, api: 'openai-responses' });
+    assert.equal(noKey.status, 400);
+    assert.equal((noKey.body['error'] as { code: string }).code, 'invalid_request');
+
+    // 非回环 http 网关：400。
+    const badGateway = await write('/api/config/fetch-models', {
+      baseUrl: 'http://example.com/v1',
+      api: 'openai-responses',
+      credentialValue: 'sk-form-key',
+    });
+    assert.equal(badGateway.status, 400);
+  } finally {
+    await host.shutdown('test');
+    await new Promise<void>((resolve) => upstream.close(() => resolve()));
     await f.cleanup();
   }
 });
