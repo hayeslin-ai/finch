@@ -33,6 +33,7 @@ import {
 } from '../cli/knowledge-commands.js';
 import { parseUserInput } from '../cli/input.js';
 import { validateTargetHost } from '../config/target.js';
+import { auditParamsOf, auditResultOf, auditTargetOf } from './audit-summary.js';
 import type { BudgetController } from '../core/budget.js';
 import type { AuditEntry, AuditLedger, AuditOperation } from '../core/audit.js';
 import type { EvidenceStore } from '../core/evidence.js';
@@ -78,6 +79,11 @@ export interface DiagnosisExtensionDeps {
   readonly updateNoticeMs?: number;
   /** 定时器注入点；省略时用全局定时器。 */
   readonly updateTimer?: TimerApi;
+  /**
+   * Web 受控 worker：输入已由宿主完成 `@附件` 解析与登记（H8）。
+   * rpc 来源的输入钩子不再解析 `@`、不重复登记附件，只做脱敏与注记注入。
+   */
+  readonly preparedInput?: boolean;
 }
 
 /** 工具名 → 审计操作类型；未知工具一律记为 DENY，避免漏审。 */
@@ -91,62 +97,6 @@ const AUDIT_OPERATIONS: Readonly<Record<string, AuditOperation>> = {
   remote_log_search: 'SEARCH',
   remote_log_read: 'READ',
 };
-
-/** 审计目标：本地操作记 `repo` 或附件编号，远程操作记目标机，绝不记绝对路径。 */
-function auditTargetOf(
-  toolName: string,
-  args: Record<string, unknown>,
-  remoteTarget: string,
-): string {
-  if (toolName.startsWith('source_')) {
-    return 'repo';
-  }
-  if (toolName.startsWith('remote_')) {
-    return remoteTarget === '' ? 'remote' : remoteTarget;
-  }
-  const attachmentId = args['attachmentId'];
-  return typeof attachmentId === 'string' ? attachmentId : 'local';
-}
-
-/** 参数摘要：只保留关键词个数、行号区间这类非敏感信息。 */
-function auditParamsOf(toolName: string, args: Record<string, unknown>): string {
-  if (toolName === 'source_read' || toolName === 'local_log_read' || toolName === 'remote_log_read') {
-    const start = args['startLine'];
-    const end = args['endLine'];
-    const range = `行 ${String(start)}-${String(end)}`;
-    if (toolName === 'source_read') {
-      return `${String(args['relativePath'])} ${range}`;
-    }
-    if (toolName === 'remote_log_read') {
-      return `${String(args['fileRef'])} ${range}`;
-    }
-    return range;
-  }
-  if (toolName === 'remote_log_list') {
-    const depth = args['maxDepth'] ?? 2;
-    const subDir = args['subDir'];
-    return typeof subDir === 'string' && subDir !== ''
-      ? `枚举 ${subDir}，深度 ${String(depth)}`
-      : `枚举根目录，深度 ${String(depth)}`;
-  }
-  if (toolName === 'remote_query_plan') {
-    // 目的与关键词原文不进账本，只记规模。
-    const planKeywords = Array.isArray(args['keywords']) ? args['keywords'].length : 0;
-    const depth = args['maxDepth'] ?? 2;
-    const subDir = args['subDir'];
-    const scope = typeof subDir === 'string' && subDir !== '' ? subDir : '根目录';
-    return `${String(planKeywords)} 个关键词 @${scope}，深度 ${String(depth)}`;
-  }
-
-  const terms = args['terms'];
-  const count = Array.isArray(terms) ? terms.length : 0;
-  if (toolName === 'remote_log_search') {
-    const refs = Array.isArray(args['fileRefs']) ? args['fileRefs'].length : 0;
-    return `${count} 个关键词 @${refs === 0 ? '全部已枚举文件' : `${String(refs)} 个文件`}`;
-  }
-  const subPath = args['subPath'];
-  return typeof subPath === 'string' ? `${count} 个关键词 @${subPath}` : `${count} 个关键词`;
-}
 
 /**
  * 模型输出的出口脱敏。
@@ -185,35 +135,6 @@ function redactMessageContent(content: unknown, redactor: Redactor): unknown | u
   });
 
   return changed ? next : undefined;
-}
-
-/** 结果摘要：只记编号、规模与是否截断，不记内容。 */
-function auditResultOf(result: unknown, isError: boolean): string {
-  if (isError) {
-    return '执行失败';
-  }
-  const details = (result as { details?: Record<string, unknown> } | undefined)?.details;
-  if (details === undefined) {
-    return '完成';
-  }
-  if (typeof details['error'] === 'string') {
-    return '拒绝';
-  }
-  const parts: string[] = [];
-  if (typeof details['filesScanned'] === 'number') {
-    parts.push(`扫描 ${details['filesScanned']} 个文件`);
-  }
-  const evidenceId = details['evidenceId'];
-  if (typeof evidenceId === 'string') {
-    parts.push(evidenceId);
-  }
-  // truncated 既可能是布尔（多数工具），也可能是 'none'/'tail'/'scan-limit'；
-  // 'none' 表示完整返回，不能算作截断。
-  const truncated = details['truncated'];
-  if (truncated === true || (typeof truncated === 'string' && truncated !== 'none')) {
-    parts.push('已截断');
-  }
-  return parts.length === 0 ? '完成' : parts.join('，');
 }
 
 /**
@@ -396,6 +317,13 @@ export function createDiagnosisExtension(deps: DiagnosisExtensionDeps) {
       // 否则诉求里出现一个 @ 就会变成文件授权，等于让用户输入扩大权限。
       if (event.source === 'extension') {
         return { action: 'transform', text: deps.redactor.redact(event.text) };
+      }
+
+      // Web 受控 worker 的 prepared-input 分支（D6 / H8）：
+      // 宿主已完成唯一一次 `@附件` 解析、登记、脱敏与注记注入；
+      // 这里原样放行，不再次解析 `@`、不重复登记附件、不二次脱敏（保持占位符编号一致）。
+      if (deps.preparedInput === true && event.source === 'rpc') {
+        return { action: 'transform', text: event.text };
       }
 
       let parsed;

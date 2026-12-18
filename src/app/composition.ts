@@ -9,6 +9,12 @@
  *   createAgentSessionFromServices → 用我们的只读工具创建会话
  *   createAgentSessionRuntime   → 包装出可被 InteractiveMode 使用的运行时
  *
+ * Web 受控 worker 复用同一组装逻辑，区别只在：
+ * - 模型运行时使用 `modelsPath: null` + 公开 `registerProvider()` 接收已校验快照（D8）；
+ * - 凭证解析只读 ConfigSnapshot，不重新读取实时 `.env` / `models.json`；
+ * - 会话记录器根与初始序号、预算高水位、会话累计查询配额由宿主注入；
+ * - 输入为宿主 prepared-input（扩展不重复解析 `@`）；升级检查关闭。
+ *
  * 安全约束在这里收口：
  * - 资源加载只启用我们自己的扩展，关闭技能、提示模板、主题与项目上下文文件；
  * - 系统提示词固定为本产品版本，不读取仓库中的 AGENTS/SYSTEM 文件；
@@ -17,7 +23,6 @@
  */
 import { execFile } from 'node:child_process';
 import { readFile, stat } from 'node:fs/promises';
-import path from 'node:path';
 import { promisify } from 'node:util';
 
 import {
@@ -33,31 +38,29 @@ import {
   type ToolDefinition,
 } from '@earendil-works/pi-coding-agent';
 
+import { buildProviderRegistration } from './snapshot-provider.js';
 import { createDiagnosisExtension } from '../agent/extension.js';
 import { checkForUpdate } from '../update/check.js';
 import { VERSION } from '../version.js';
-import { createRemotePlanTool } from '../agent/remote-plan-tool.js';
-import { createRemoteTools } from '../agent/remote-tools.js';
-import { RemoteAccess } from '../remote/access.js';
-import { remoteBridgeEnv } from '../remote/connector.js';
-import { loginRemote, type RemoteLoginRequest } from '../remote/login-flow.js';
-import { RemotePlanGate } from '../remote/plan-gate.js';
 import { SYSTEM_PROMPT } from '../agent/system-prompt.js';
-import { createReadOnlyTools } from '../agent/tools.js';
 import type { LoadedConfig } from '../config/load.js';
 import type { ModelCandidate } from '../config/model-selection.js';
 import type { AppPaths } from '../config/paths.js';
-import { AuditLedger } from '../core/audit.js';
-import { BudgetController } from '../core/budget.js';
-import { EvidenceStore } from '../core/evidence.js';
-import { AttachmentRegistry } from '../logs/attachments.js';
-import { openRepository, type RepositoryHandle } from '../repository/read.js';
-import { Redactor } from '../security/redactor.js';
+import type { ConfigSnapshot } from '../config/transaction.js';
+import type { AuditLedger } from '../core/audit.js';
+import type { BudgetController } from '../core/budget.js';
+import type { QueryQuota } from '../core/query-quota.js';
+import type { EvidenceStore } from '../core/evidence.js';
+import type { AttachmentRegistry } from '../logs/attachments.js';
+import type { RemoteAccess } from '../remote/access.js';
+import type { Redactor } from '../security/redactor.js';
 import { createSessionId } from '../storage/session.js';
-import { SessionRecorder } from '../storage/recorder.js';
+import type { SessionRecorder } from '../storage/recorder.js';
 import type { KnowledgeContext } from '../cli/knowledge-commands.js';
+import { createSessionCore } from './session-core.js';
 
 const execFileAsync = promisify(execFile);
+
 
 /** 组装结果。 */
 export interface Composition {
@@ -66,6 +69,9 @@ export interface Composition {
   readonly audit: AuditLedger;
   readonly budget: BudgetController;
   readonly redactor: Redactor;
+  readonly attachments: AttachmentRegistry;
+  readonly remoteAccess: RemoteAccess;
+  readonly recorder: SessionRecorder;
   readonly currentModel: ModelCandidate;
   readonly serviceId: string;
   /** 本次会话标识；恢复时为原会话，新建时为本次生成。 */
@@ -83,6 +89,26 @@ export interface ComposeOptions {
   readonly knowledge: KnowledgeContext;
   /** 恢复的会话标识；省略时新建。 */
   readonly sessionId?: string;
+  /**
+   * 同一事务版本的配置快照（Web worker 注入）。
+   * 提供时 compose 不重新读取实时 `.env` / `models.json`，且模型运行时使用
+   * `modelsPath: null` + `registerProvider` 只加载当前 provider。
+   */
+  readonly snapshot?: ConfigSnapshot;
+  /** 会话事件记录根目录；省略时为 paths.stateDir（CLI 行为）。 */
+  readonly recorderStateDir?: string;
+  /** 续接既有 events.jsonl 的序号高水位；省略时从 0 开始。 */
+  readonly initialEventSeq?: number;
+  /** 恢复的时间预算高水位（会话累计；totalMs 创建时固定）。 */
+  readonly budgetState?: { readonly totalMs: number; readonly consumedMs: number };
+  /** 会话累计查询配额（D4.1）；省略时只受授权内配额约束（CLI 旧行为）。 */
+  readonly queryQuota?: QueryQuota;
+  /** 宿主已解析输入（Web prepared-input，H8）：扩展 rpc 输入钩子不重复解析 `@`。 */
+  readonly preparedInput?: boolean;
+  /** 关闭升级检查（Web 省略 updateCheck）。 */
+  readonly disableUpdateCheck?: boolean;
+  /** 远程授权执行点复核（D4.1 线性化点）：宿主注入的“仍可发送”判断。 */
+  readonly canDispatchRemote?: () => boolean;
 }
 
 /** 只使用当前 provider 的内存凭证存储；不读磁盘、不读环境。 */
@@ -95,7 +121,7 @@ function createCredentialStore(providerId: string, apiKey: string) {
       return [{ providerId, type: 'api_key' as const }];
     },
     async modify() {
-      // 运行期不修改凭证：写入由用户手工编辑 models.json 完成。
+      // 运行期不修改凭证：写入由用户手工编辑 models.json 或受信配置入口完成。
       return undefined;
     },
     async delete(): Promise<void> {
@@ -104,8 +130,13 @@ function createCredentialStore(providerId: string, apiKey: string) {
   };
 }
 
-/** 从 `.env` 读取凭证变量值；只在内存中使用。 */
-async function resolveApiKey(paths: AppPaths, variable: string): Promise<string> {
+/** 从 `.env` 文本读取凭证变量值；只在内存中使用。 */
+function resolveApiKeyFromValues(values: ReadonlyMap<string, string>, variable: string): string {
+  return (values.get(variable) ?? '').trim();
+}
+
+/** 从 `.env` 文件读取凭证变量值（无快照时的兼容路径）。 */
+async function resolveApiKeyFromFile(paths: AppPaths, variable: string): Promise<string> {
   const text = await readFile(paths.envFile, 'utf8');
   const pattern = new RegExp(`^\\s*(?:export\\s+)?${variable}\\s*=\\s*(.*)$`, 'm');
   const match = pattern.exec(text);
@@ -120,12 +151,21 @@ async function resolveCredentials(
   paths: AppPaths,
   providerId: string,
   modelId: string,
+  snapshot: ConfigSnapshot | undefined,
 ): Promise<{ apiKey: string }> {
-  const raw = await readFile(paths.modelsFile, 'utf8');
-  const document = JSON.parse(raw) as {
-    providers?: Record<string, { apiKey?: string; models?: Array<{ id?: string }> }>;
-  };
-  const provider = document.providers?.[providerId];
+  let provider: { apiKey?: string; models?: Array<{ id?: string }> } | undefined;
+  if (snapshot !== undefined) {
+    const providers = snapshot.modelsDocument['providers'] as
+      | Record<string, { apiKey?: string; models?: Array<{ id?: string }> }>
+      | undefined;
+    provider = providers?.[providerId];
+  } else {
+    const raw = await readFile(paths.modelsFile, 'utf8');
+    const document = JSON.parse(raw) as {
+      providers?: Record<string, { apiKey?: string; models?: Array<{ id?: string }> }>;
+    };
+    provider = document.providers?.[providerId];
+  }
   if (provider === undefined) {
     throw new Error(`模型中不存在 provider：${providerId}`);
   }
@@ -135,22 +175,48 @@ async function resolveCredentials(
 
   const apiKey = provider.apiKey ?? '';
   const reference = /^\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?$/.exec(apiKey);
-  return { apiKey: reference === null ? apiKey : await resolveApiKey(paths, reference[1] ?? '') };
+  if (reference === null) {
+    return { apiKey };
+  }
+  const variable = reference[1] ?? '';
+  return {
+    apiKey:
+      snapshot === undefined
+        ? await resolveApiKeyFromFile(paths, variable)
+        : resolveApiKeyFromValues(snapshot.values, variable),
+  };
 }
 
 /** 读取仓库版本信息；不可用时返回 unknown，不阻断诊断。 */
 export async function readRepositoryVersion(repoRoot: string): Promise<{
   commit: string;
+  branch?: string;
   dirty: boolean;
 }> {
   try {
     const { stdout } = await execFileAsync('git', ['-C', repoRoot, 'rev-parse', '--short', 'HEAD'], {
       timeout: 5_000,
     });
+    let branch: string | undefined;
+    try {
+      const branchResult = await execFileAsync('git', ['-C', repoRoot, 'rev-parse', '--abbrev-ref', 'HEAD'], {
+        timeout: 5_000,
+      });
+      const name = branchResult.stdout.trim();
+      if (name !== '' && name !== 'HEAD') {
+        branch = name;
+      }
+    } catch {
+      branch = undefined;
+    }
     const { stdout: statusOut } = await execFileAsync('git', ['-C', repoRoot, 'status', '--porcelain'], {
       timeout: 5_000,
     });
-    return { commit: stdout.trim(), dirty: statusOut.trim() !== '' };
+    return {
+      commit: stdout.trim(),
+      ...(branch === undefined ? {} : { branch }),
+      dirty: statusOut.trim() !== '',
+    };
   } catch {
     return { commit: 'unknown', dirty: false };
   }
@@ -179,38 +245,52 @@ export async function compose(options: ComposeOptions): Promise<Composition> {
     throw new Error('尚未确定模型：models.json 中有多个候选时请用 --model 指定');
   }
 
-  const repository = await openRepository(config.repoRoot);
-  if ('error' in repository) {
-    throw new Error(`仓库不可用：${repository.error}`);
-  }
-
-  const { apiKey } = await resolveCredentials(paths, selected.provider, selected.modelId);
+  const { apiKey } = await resolveCredentials(paths, selected.provider, selected.modelId, options.snapshot);
   if (apiKey === '') {
     throw new Error('缺少模型凭证：请检查 models.json 中的 apiKey');
   }
 
+  const sessionId = options.sessionId ?? createSessionId();
+  const core = await createSessionCore({
+    config,
+    paths,
+    sessionId,
+    ...(options.budgetState === undefined ? {} : { totalMs: options.budgetState.totalMs, consumedMs: options.budgetState.consumedMs }),
+    ...(options.queryQuota === undefined ? {} : { queryQuota: options.queryQuota }),
+    ...(options.canDispatchRemote === undefined ? {} : { canDispatchRemote: options.canDispatchRemote }),
+    ...(options.recorderStateDir === undefined ? {} : { recorderStateDir: options.recorderStateDir }),
+    ...(options.initialEventSeq === undefined ? {} : { initialEventSeq: options.initialEventSeq }),
+  });
+
   // 附件授权在组装阶段完成；单个附件失败只跳过该附件，不阻断整体。
-  // 会话中的 @文件 由扩展在输入钩子里继续登记到同一个登记表。
-  const attachments = new AttachmentRegistry();
+  const attachments = core.attachments;
   for (const target of options.attachmentPaths ?? []) {
     await attachments.register(target);
   }
 
-  const redactor = new Redactor();
-  const evidence = new EvidenceStore();
-  const audit = new AuditLedger();
-  const budget = new BudgetController({ totalMs: config.limits.DIAGNOSIS_TIMEOUT_MS });
-  // 恢复会话时沿用原会话标识，事件才会追加到同一目录；
-  // 否则 -c 恢复出来的摘要永远是空的。
-  const recorder = new SessionRecorder(paths.stateDir, options.sessionId ?? createSessionId());
-
-  const runtimeOptions: CreateModelRuntimeOptions = {
-    modelsPath: paths.modelsFile,
-    credentials: createCredentialStore(selected.provider, apiKey),
-    refreshOnCreate: false,
-    allowModelNetwork: false,
-  };
-  const modelRuntime = await ModelRuntime.create(runtimeOptions);
+  let modelRuntime: ModelRuntime;
+  if (options.snapshot === undefined) {
+    const runtimeOptions: CreateModelRuntimeOptions = {
+      modelsPath: paths.modelsFile,
+      credentials: createCredentialStore(selected.provider, apiKey),
+      refreshOnCreate: false,
+      allowModelNetwork: false,
+    };
+    modelRuntime = await ModelRuntime.create(runtimeOptions);
+  } else {
+    // Web 受控 worker：不读实时 models.json / 通用 Pi 配置，只注册已校验的当前 provider。
+    const runtimeOptions: CreateModelRuntimeOptions = {
+      modelsPath: null,
+      credentials: createCredentialStore(selected.provider, apiKey),
+      refreshOnCreate: false,
+      allowModelNetwork: false,
+    };
+    modelRuntime = await ModelRuntime.create(runtimeOptions);
+    const registration = buildProviderRegistration(options.snapshot, selected.provider, apiKey);
+    if (registration !== undefined) {
+      modelRuntime.registerProvider(selected.provider, registration);
+    }
+  }
   const model = modelRuntime.getModel(selected.provider, selected.modelId);
   if (model === undefined) {
     throw new Error(`模型不存在：${selected.provider}/${selected.modelId}`);
@@ -223,62 +303,26 @@ export async function compose(options: ComposeOptions): Promise<Composition> {
     cacheWarming: 'off',
   });
 
-  // 远程登录参数在组装根一次性提取：白名单之外的值（如模型凭证）
-  // 不会进入登录子进程环境，也不会进入扩展依赖。
-  const remoteValues = remoteBridgeEnv(config.values);
-  const remoteIssues = config.issues
-    .filter((issue) => issue.group === 'remote')
-    .map((issue) => ({ key: issue.key, reason: issue.reason }));
-
-  // 授权层与会话同生命周期：/remote 计划确认后由工具层建立，dispose 统一释放。
-  const remoteAccess = new RemoteAccess({
-    audit,
-    canWork: () => budget.canStartWork(),
-    limits: config.limits,
-    queryTimeoutMs: config.limits.QUERY_TIMEOUT_MS,
-  });
-
-  // 待确认请求与授权编号在组装根内共享：/remote 命令登记，
-  // remote_query_plan 工具消费；编号单调递增，便于审计对照。
-  const remoteGate = new RemotePlanGate();
-  let grantCounter = 0;
-  const nextGrantId = (): string => {
-    grantCounter += 1;
-    return `grant-${String(grantCounter)}`;
-  };
-
-  const remoteSettings = {
-    available: config.available.remote,
-    issues: remoteIssues,
-    values: remoteValues,
-    connectTimeoutMs: config.limits.CONNECT_TIMEOUT_MS,
-    queryTimeoutMs: config.limits.QUERY_TIMEOUT_MS,
-    limits: {
-      maxQueries: config.limits.MAX_QUERY_COUNT,
-      maxFiles: config.limits.MAX_FILES,
-      maxResultLines: config.limits.MAX_RESULT_LINES,
-      maxResultBytes: config.limits.MAX_RESULT_BYTES,
-    },
-    ...(remoteValues['APP_USER'] === undefined ? {} : { appUser: remoteValues['APP_USER'] }),
-  };
-
   const extension = createDiagnosisExtension({
     paths,
-    remote: remoteSettings,
-    remoteAccess,
-    remoteGate,
+    remote: core.remoteSettings,
+    remoteAccess: core.remoteAccess,
+    remoteGate: core.remoteGate,
     knowledge: options.knowledge,
-    budget,
-    evidence,
-    redactor,
+    budget: core.budget,
+    evidence: core.evidence,
+    redactor: core.redactor,
     attachments,
-    recorder,
+    recorder: core.recorder,
     serviceId: config.serviceId,
     modelLabel: `${selected.provider}/${selected.modelId}`,
-    audit,
+    audit: core.audit,
+    ...(options.preparedInput === true ? { preparedInput: true } : {}),
     // 升级检查接在这里，而不是扩展内部直接实现：
-    // 扩展属于适配层，不应该知道缓存路径与版本号来源。
-    updateCheck: () => checkForUpdate({ stateDir: paths.stateDir, currentVersion: VERSION }),
+    // 扩展属于适配层，不应该知道缓存路径与版本号来源。Web 省略 updateCheck。
+    ...(options.disableUpdateCheck === true
+      ? {}
+      : { updateCheck: () => checkForUpdate({ stateDir: paths.stateDir, currentVersion: VERSION }) }),
   });
 
   /** 构造服务与会话；/new、/resume 时会再次调用。 */
@@ -303,46 +347,7 @@ export async function compose(options: ComposeOptions): Promise<Composition> {
       },
     });
 
-    const tools: ToolDefinition[] = [
-      ...createReadOnlyTools({
-        repository: repository as RepositoryHandle,
-        evidence,
-        redactor,
-        // 返回的是实时视图：会话中新授权的 @文件 必须对工具立即可见。
-        attachments: attachments.toolView,
-        limits: config.limits,
-        canWork: () => budget.canStartWork(),
-      }),
-      // 远程工具常驻注册，但只有 /remote 计划获确认并完成登录后才真正可用：
-      // 未授权时它们返回可操作的拒绝原因，不会发送任何字节。
-      ...createRemoteTools({
-        access: remoteAccess,
-        evidence,
-        redactor,
-        limits: config.limits,
-        target: () => remoteAccess.currentGrant?.target ?? '',
-      }),
-      // 计划门禁工具：模型提交计划，宿主弹窗确认后才登录并建立授权。
-      createRemotePlanTool({
-        gate: remoteGate,
-        access: remoteAccess,
-        limits: {
-          maxQueries: config.limits.MAX_QUERY_COUNT,
-          maxFiles: config.limits.MAX_FILES,
-          maxResultLines: config.limits.MAX_RESULT_LINES,
-          maxResultBytes: config.limits.MAX_RESULT_BYTES,
-        },
-        login: (request: RemoteLoginRequest) =>
-          loginRemote(request, {
-            paths,
-            settings: remoteSettings,
-            access: remoteAccess,
-            audit,
-          }),
-        nextGrantId,
-      }),
-    ];
-
+    const tools = core.tools;
     const result = await createAgentSessionFromServices({
       services,
       sessionManager,
@@ -350,7 +355,7 @@ export async function compose(options: ComposeOptions): Promise<Composition> {
       // 白名单只列我们的工具：SDK 的 tools 是启用白名单，
       // 传空数组会把自定义工具一并禁用。
       tools: tools.map((tool) => tool.name),
-      customTools: tools,
+      customTools: [...tools],
     });
 
     return { ...result, services, diagnostics: services.diagnostics };
@@ -364,24 +369,27 @@ export async function compose(options: ComposeOptions): Promise<Composition> {
 
   return {
     runtime,
-    evidence,
-    audit,
-    budget,
-    redactor,
+    evidence: core.evidence,
+    audit: core.audit,
+    budget: core.budget,
+    redactor: core.redactor,
+    attachments,
+    remoteAccess: core.remoteAccess,
+    recorder: core.recorder,
     currentModel: selected,
     serviceId: config.serviceId,
-    sessionId: recorder.sessionId,
+    sessionId: core.recorder.sessionId,
     dispose: async () => {
       // 先释放远程连接：它可能带着一个正在等待响应的查询。
-      await remoteAccess.dispose();
+      await core.remoteAccess.dispose();
       // 取消预算：会话结束后不再发放任何执行许可。
       // 计时本身由扩展在 agent_start / agent_settled 上驱动（见 agent/extension.ts）。
-      budget.cancel();
+      core.budget.cancel();
       // 先落盘再清空：会话记录要在退出前写完，脱敏映射则不应留在内存里。
-      recorder.record('session.close', { evidence: evidence.summary().count });
-      await recorder.flush();
-      redactor.clear();
-      evidence.clear();
+      core.recorder.record('session.close', { evidence: core.evidence.summary().count });
+      await core.recorder.flush();
+      core.redactor.clear();
+      core.evidence.clear();
       attachments.clear();
     },
   };
