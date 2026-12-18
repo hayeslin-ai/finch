@@ -138,6 +138,8 @@ const state = {
   currentTurnId: undefined as string | undefined,
   warnings: [] as string[],
   inputBusy: false,
+  /** 后端服务已停止/正在关闭：禁用输入框与发送按钮，提示重新启动。 */
+  serverDown: false,
   view: 'chat' as 'chat' | 'empty' | 'config' | 'knowledge' | 'workspace',
 };
 
@@ -204,7 +206,13 @@ function authHeaders(extra?: Record<string, string>): Record<string, string> {
 }
 
 async function apiGet<T>(path: string): Promise<T> {
-  const response = await fetch(path, { headers: authHeaders(), cache: 'no-store' });
+  let response: Response;
+  try {
+    response = await fetch(path, { headers: authHeaders(), cache: 'no-store' });
+  } catch {
+    markServerDown('无法连接 finch web 服务，服务可能已停止。');
+    throw new ApiError(0, { code: 'network_error', message: '服务已停止' });
+  }
   return handleResponse<T>(response);
 }
 
@@ -213,15 +221,21 @@ async function apiWrite<T>(
   path: string,
   body: unknown,
 ): Promise<T> {
-  const response = await fetch(path, {
-    method,
-    headers: authHeaders({
-      'Content-Type': 'application/json',
-      'X-Finch-Request': '1',
-      'Idempotency-Key': newIdempotencyKey(),
-    }),
-    body: JSON.stringify(body ?? {}),
-  });
+  let response: Response;
+  try {
+    response = await fetch(path, {
+      method,
+      headers: authHeaders({
+        'Content-Type': 'application/json',
+        'X-Finch-Request': '1',
+        'Idempotency-Key': newIdempotencyKey(),
+      }),
+      body: JSON.stringify(body ?? {}),
+    });
+  } catch {
+    markServerDown('无法连接 finch web 服务，服务可能已停止。');
+    throw new ApiError(0, { code: 'network_error', message: '服务已停止' });
+  }
   return handleResponse<T>(response);
 }
 
@@ -235,9 +249,35 @@ async function handleResponse<T>(response: Response): Promise<T> {
   }
   authFailures = 0;
   if (!response.ok) {
-    throw new ApiError(response.status, await safeError(response));
+    const payload = await safeError(response);
+    if (response.status === 503 && (payload.code === 'server_shutting_down' || payload.code === 'server_down')) {
+      markServerDown('finch web 服务正在关闭或已停止。');
+    }
+    throw new ApiError(response.status, payload);
   }
   return (await response.json()) as T;
+}
+
+/** 标记后端已停止：禁用输入框/发送按钮并展示不可关闭的横幅。 */
+function markServerDown(reason: string): void {
+  if (state.serverDown) return;
+  state.serverDown = true;
+  streamAbort?.abort();
+  state.warnings = state.warnings.filter((item) => !item.includes('finch web 服务'));
+  state.warnings.push(reason);
+  renderBanner();
+  renderComposer();
+  renderHeader();
+}
+
+/** 后端重新可用（收到新的 snapshot）时恢复输入。 */
+function markServerUp(): void {
+  if (!state.serverDown) return;
+  state.serverDown = false;
+  state.warnings = state.warnings.filter((item) => !item.includes('finch web 服务'));
+  renderBanner();
+  renderComposer();
+  renderHeader();
 }
 
 class ApiError extends Error {
@@ -269,6 +309,8 @@ async function safeError(response: Response): Promise<{ code: string; message: s
 // SSE（fetch + ReadableStream；显式 Authorization）
 // ---------------------------------------------------------------------------
 
+let connectFailures = 0;
+
 async function connectEvents(): Promise<void> {
   if (authToken === undefined) {
     showAuthError();
@@ -282,9 +324,17 @@ async function connectEvents(): Promise<void> {
       signal: streamAbort.signal,
       cache: 'no-store',
     });
+    if (response.status === 503 || response.status === 404) {
+      // 后端正在关闭（503）或进程已停止后连接被拒（404 属于其他情况）——视为服务已停止。
+      if (response.status === 503) {
+        markServerDown('finch web 服务正在关闭或已停止。');
+        return;
+      }
+    }
     if (!response.ok || response.body === null) {
       throw new Error('SSE 连接失败');
     }
+    connectFailures = 0;
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = '';
@@ -300,21 +350,30 @@ async function connectEvents(): Promise<void> {
         handleSseFrame(frame);
       }
     }
-    if (!state.bootstrap?.shuttingDown) {
+    if (!state.bootstrap?.shuttingDown && !state.serverDown) {
       scheduleReconnect();
     }
   } catch {
-    if (!streamAbort.signal.aborted) {
-      scheduleReconnect();
+    if (streamAbort.signal.aborted) {
+      // 主动 abort（服务已停止标记或页面状态切换）：不再重连。
+      return;
     }
+    // fetch 抛错通常意味着连接被拒绝（服务进程已退出）。
+    connectFailures += 1;
+    if (connectFailures >= 2) {
+      markServerDown('无法连接 finch web 服务，服务已停止。');
+      return;
+    }
+    scheduleReconnect();
   }
 }
 
 let reconnectDelay = 500;
 
 function scheduleReconnect(): void {
-  if (authFailures >= 3) return;
+  if (authFailures >= 3 || state.serverDown) return;
   setTimeout(() => {
+    if (state.serverDown) return;
     reconnectDelay = Math.min(reconnectDelay * 2, 5000);
     void connectEvents().then(() => reconcileAfterReconnect());
   }, reconnectDelay);
@@ -339,8 +398,7 @@ function handleSseFrame(frame: string): void {
   } else if (eventName === 'ping') {
     // 心跳。
   } else if (eventName === 'server.shutdown') {
-    state.warnings.push('服务正在关闭');
-    renderBanner();
+    markServerDown('finch web 服务正在关闭，输入已禁用。');
   } else {
     applySessionEvent(parsed as SessionEvent);
   }
@@ -350,6 +408,7 @@ function handleSnapshot(snapshot: Extract<ServerEvent, { type: 'snapshot' }>): v
   if (state.bootstrap !== undefined) {
     state.bootstrap.serverEpoch = snapshot.serverEpoch;
   }
+  markServerUp();
   const active = new Set<string>();
   for (const item of snapshot.sessions as SnapshotSession[]) {
     active.add(item.sessionId);
@@ -563,6 +622,15 @@ function renderBanner(): void {
   const container = document.getElementById('banner');
   if (container === null) return;
   clear(container);
+  if (state.serverDown) {
+    container.append(
+      el(
+        'div',
+        { className: 'banner warning down' },
+        el('span', { text: 'finch web 服务已停止：输入框已禁用。重新运行 finch web start，再执行 finch web open 获取新入口。' }),
+      ),
+    );
+  }
   if (state.warnings.length > 0) {
     const last = state.warnings.slice(-3);
     for (const warning of last) {
@@ -689,6 +757,7 @@ function renderHeader(): void {
             ? undefined
             : el('span', { className: 'chip', text: runtime.state });
         })(),
+        state.serverDown ? el('span', { className: 'chip warn', text: '服务已停止' }) : undefined,
       ),
     ),
     el(
@@ -986,9 +1055,13 @@ function renderComposer(): void {
     initComposer();
     if (composerEls === undefined) return;
   }
-  const disabled = state.selectedSessionId === undefined;
+  const disabled = state.selectedSessionId === undefined || state.serverDown;
   composerEls.textarea.disabled = disabled;
-  composerEls.textarea.placeholder = disabled ? '先选择或新建会话…' : '输入日志、@ 附件或 / 命令…';
+  composerEls.textarea.placeholder = state.serverDown
+    ? '服务已停止：请重新运行 finch web start 后执行 finch web open'
+    : disabled
+      ? '先选择或新建会话…'
+      : '输入日志、@ 附件或 / 命令…';
   composerEls.send.textContent = state.inputBusy ? '停止生成' : '发送';
   composerEls.send.disabled = disabled;
   if (disabled) {
@@ -1161,7 +1234,7 @@ async function selectSession(workspaceId: string, sessionId: string): Promise<vo
 
 async function sendMessage(): Promise<void> {
   const sessionId = state.selectedSessionId;
-  if (sessionId === undefined) return;
+  if (sessionId === undefined || state.serverDown) return;
   const text = currentInputValue().trim();
   if (text === '') return;
   if (utf8Bytes(text) > 1024 * 1024) {
@@ -1195,7 +1268,7 @@ async function sendMessage(): Promise<void> {
 
 async function stopGeneration(): Promise<void> {
   const sessionId = state.selectedSessionId;
-  if (sessionId === undefined) return;
+  if (sessionId === undefined || state.serverDown) return;
   const runtime = state.bootstrap?.activeRuntimes.find((item) => item.sessionId === sessionId);
   const turnId = state.currentTurnId ?? runtime?.turnId;
   if (turnId === undefined) return;
@@ -1649,8 +1722,17 @@ async function main(): Promise<void> {
   }
   try {
     await refreshBootstrap();
-  } catch {
+  } catch (error) {
+    if (error instanceof ApiError && error.payload.code === 'network_error') {
+      // 后端已停止：保留界面并禁用输入，提示重新启动（不误报认证失效）。
+      renderAll();
+      return;
+    }
     showAuthError();
+    return;
+  }
+  if (state.serverDown) {
+    renderAll();
     return;
   }
   await connectEvents();
