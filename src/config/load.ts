@@ -6,14 +6,18 @@
  * 因此这里按能力校验：基础、本地诊断、远程功能分开判断，
  * 并明确哪些问题必须拒绝启动、哪些只需提示。
  */
-import { readFile } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
 import path from 'node:path';
+import { promisify } from 'node:util';
 
-import { inspectPath, type AppPaths, type PathCheck } from './paths.js';
-import { parseDotenv, type DotenvError } from './dotenv.js';
+import type { AppPaths, PathCheck } from './paths.js';
 import { parseLimits, type LimitIssue, type Limits } from './limits.js';
-import { resolveModelSelection, type ModelCandidate } from './model-selection.js';
+import type { ModelCandidate } from './model-selection.js';
 import { validateBastionHost } from './target.js';
+import { readConfigSnapshot } from './transaction.js';
+import { workspaceScopeId, workspaceHash } from '../core/service-id.js';
+
+const execFileAsync = promisify(execFile);
 
 /** 配置分组；缺失只影响对应能力。 */
 export type ConfigGroup = 'base' | 'local' | 'remote';
@@ -41,6 +45,12 @@ export interface LoadedConfig {
   readonly pathChecks: readonly PathCheck[];
   /** 组内无问题时视为该能力可用。 */
   readonly available: Readonly<Record<ConfigGroup, boolean>>;
+  /** 同一事务版本的配置快照（D8）：compose、凭证解析与远程环境只消费它，不重读实时文件。 */
+  readonly snapshot?: import('./transaction.js').ConfigSnapshot;
+  /** 工作区 realpath 哈希，用于 Web 的 wsId 与知识 scope。 */
+  readonly workspaceHash?: string;
+  /** 知识逻辑作用域（ws-<hash>）；CLI 与 Web 共用。 */
+  readonly scopeId?: string;
 }
 
 /**
@@ -71,14 +81,6 @@ const REQUIRED_KEYS: Readonly<Record<ConfigGroup, readonly string[]>> = {
     'LOG_DIR',
   ],
 };
-
-function collectDotenvIssues(errors: readonly DotenvError[]): ConfigIssue[] {
-  return errors.map((error) => ({
-    group: 'base' as const,
-    key: `line:${error.line}`,
-    reason: error.reason,
-  }));
-}
 
 function collectLimitIssues(issues: readonly LimitIssue[]): ConfigIssue[] {
   return issues.map((issue) => ({
@@ -112,9 +114,6 @@ function collectMissingKeys(group: ConfigGroup, values: ReadonlyMap<string, stri
 export async function deriveScope(cwd: string): Promise<{ repoRoot: string; serviceId: string }> {
   let repoRoot = path.resolve(cwd);
   try {
-    const { execFile } = await import('node:child_process');
-    const { promisify } = await import('node:util');
-    const execFileAsync = promisify(execFile);
     const { stdout } = await execFileAsync('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], {
       timeout: 5_000,
     });
@@ -183,43 +182,39 @@ function collectBastionIssues(values: ReadonlyMap<string, string>): ConfigIssue[
  *
  * 文件不存在不算错误：`init` 尚未执行时应给出可操作提示，
  * 而不是让用户面对一个异常堆栈。
+ *
+ * D8：所有读取都经 config.transaction 的共同锁与快照接口，
+ * 未决配置事务会先恢复；快照随 LoadedConfig 返回供同一会话消费。
  */
 export async function loadConfig(
   paths: AppPaths,
-  options?: { readonly model?: string },
+  options?: { readonly model?: string; readonly cwd?: string },
 ): Promise<LoadedConfig> {
-  const pathChecks = [
-    inspectPath(paths.configDir, 'directory'),
-    inspectPath(paths.envFile, 'file'),
-    inspectPath(paths.modelsFile, 'file'),
-  ];
-
+  const snapshot = await readConfigSnapshot(paths);
+  const pathChecks = snapshot.pathChecks;
   const issues: ConfigIssue[] = [];
   const warnings: ConfigIssue[] = [];
 
-  // .env 与 models.json 可能含凭证，权限不安全时阻断。
   const [configDirCheck, envCheck, modelsCheck] = pathChecks;
   for (const check of [configDirCheck, envCheck, modelsCheck]) {
     if (check !== undefined && check.exists && check.unsafe) {
       issues.push({ group: 'base', key: check.path, reason: check.reason ?? '路径不安全' });
     }
   }
-  if (!pathChecks[0]?.exists) {
+  if (!configDirCheck?.exists) {
     issues.push({ group: 'base', key: paths.configDir, reason: '配置目录不存在' });
   }
 
-  let values = new Map<string, string>();
-  if (envCheck?.exists && !envCheck.unsafe) {
-    const text = await readFile(paths.envFile, 'utf8');
-    const parsed = parseDotenv(text);
-    values = new Map(parsed.values);
-    issues.push(...collectDotenvIssues(parsed.errors));
-  } else if (envCheck?.exists && envCheck.unsafe) {
+  const values = new Map(snapshot.values);
+  if (envCheck?.exists && envCheck.unsafe) {
     issues.push({ group: 'base', key: paths.envFile, reason: '拒绝读取不安全的配置文件' });
+  }
+  for (const error of snapshot.envErrors) {
+    issues.push({ group: 'base', key: `line:${String(error.line)}`, reason: error.reason });
   }
 
   // 诊断范围由启动目录推导；显式遗留值也不会被采用，避免两处来源不一致。
-  const scope = await deriveScope(process.cwd());
+  const scope = await deriveScope(options?.cwd ?? process.cwd());
   values.set('REPO_ROOT', scope.repoRoot);
   values.set('SERVICE_ID', scope.serviceId);
 
@@ -232,9 +227,19 @@ export async function loadConfig(
   issues.push(...collectBastionIssues(values));
 
   // 当前模型：唯一候选自动采用，多候选必须显式 --model。
-  const modelSelection = await resolveModelSelection(paths, options?.model);
-  if (!modelSelection.ok) {
-    issues.push({ group: 'local', key: 'model', reason: modelSelection.reason });
+  const candidates = snapshot.candidates;
+  let model: ModelCandidate | undefined;
+  let modelAutoSelected = false;
+  if (envCheck?.exists && !envCheck.unsafe) {
+    const selection = selectFromCandidates(candidates, options?.model);
+    if (selection.ok) {
+      model = selection.selected;
+      modelAutoSelected = selection.autoSelected;
+    } else {
+      issues.push({ group: 'local', key: 'model', reason: selection.reason });
+    }
+  } else {
+    issues.push({ group: 'local', key: 'model', reason: 'models.json 中没有可用模型；请先运行 finch provider 配置' });
   }
 
   // 外部程序默认从 PATH 查找，环境变量只是可选覆盖；
@@ -258,13 +263,48 @@ export async function loadConfig(
   return {
     values,
     limits,
-    ...(modelSelection.ok ? { model: modelSelection.selected } : {}),
-    modelAutoSelected: modelSelection.ok ? modelSelection.autoSelected : false,
+    ...(model === undefined ? {} : { model }),
+    modelAutoSelected,
     repoRoot: scope.repoRoot,
     serviceId: scope.serviceId,
     issues,
     warnings,
     pathChecks,
     available,
+    snapshot,
+    workspaceHash: workspaceHash(scope.repoRoot),
+    scopeId: workspaceScopeId(scope.repoRoot),
+  };
+}
+
+/** 从候选列表选择模型（与 resolveModelSelection 同一规则：显式不存在不回退）。 */
+function selectFromCandidates(
+  candidates: readonly ModelCandidate[],
+  requested?: string,
+): { ok: true; selected: ModelCandidate; autoSelected: boolean } | { ok: false; reason: string } {
+  if (requested !== undefined && requested.trim() !== '') {
+    const value = requested.trim();
+    const slash = value.indexOf('/');
+    if (slash <= 0 || slash === value.length - 1) {
+      return { ok: false, reason: '模型格式应为 <provider>/<modelId>，例如 Magpie/group/md-default' };
+    }
+    const parsed: ModelCandidate = { provider: value.slice(0, slash), modelId: value.slice(slash + 1) };
+    const exists = candidates.some(
+      (item) => item.provider === parsed.provider && item.modelId === parsed.modelId,
+    );
+    if (!exists) {
+      return { ok: false, reason: `models.json 中不存在该模型：${parsed.provider}/${parsed.modelId}` };
+    }
+    return { ok: true, selected: parsed, autoSelected: false };
+  }
+  if (candidates.length === 1) {
+    return { ok: true, selected: candidates[0] as ModelCandidate, autoSelected: true };
+  }
+  if (candidates.length === 0) {
+    return { ok: false, reason: 'models.json 中没有可用模型；请先运行 finch provider 配置' };
+  }
+  return {
+    ok: false,
+    reason: `models.json 中有 ${String(candidates.length)} 个模型，请用 --model 指定其中一个`,
   };
 }

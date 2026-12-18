@@ -1,0 +1,280 @@
+/**
+ * Web 配置服务（D8 / H13）：凭证联合类型 keep/reference/literal、白名单与安全视图。
+ */
+import assert from 'node:assert/strict';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+
+import { resolveAppPaths, type AppPaths } from '../../src/config/paths.js';
+import {
+  buildConfigView,
+  ConfigServiceError,
+  planEnvUpdate,
+  planProviderUpdate,
+} from '../../src/config/config-service.js';
+import { readConfigSnapshot } from '../../src/config/transaction.js';
+
+async function fixture(models: unknown, env = 'MODEL_API_KEY=secret-value\nJUMP_HOST=198.51.100.10\nJUMP_PORT=22\n') {
+  const home = await mkdtemp(path.join(tmpdir(), 'finch-cfg-'));
+  const paths: AppPaths = resolveAppPaths(home);
+  await mkdir(paths.configDir, { recursive: true, mode: 0o700 });
+  await writeFile(paths.envFile, env, { mode: 0o600 });
+  await writeFile(paths.modelsFile, JSON.stringify(models), { mode: 0o600 });
+  const snapshot = await readConfigSnapshot(paths);
+  return { home, paths, snapshot, cleanup: () => rm(home, { recursive: true, force: true }) };
+}
+
+const LITERAL_MODELS = {
+  providers: {
+    mine: {
+      baseUrl: 'https://gw.example/v1',
+      api: 'openai-responses',
+      apiKey: 'sk-literal-existing-key',
+      headers: { 'X-Custom': 'keep-me' },
+      models: [{ id: 'm1', name: 'm1' }],
+    },
+  },
+};
+
+const REFERENCE_MODELS = {
+  providers: {
+    mine: {
+      baseUrl: 'https://gw.example/v1',
+      api: 'openai-responses',
+      apiKey: '$MODEL_API_KEY',
+      models: [{ id: 'm1', name: 'm1' }],
+    },
+  },
+};
+
+test('安全视图不返回任何密钥明文，只返回 configured 或变量引用', async () => {
+  const f = await fixture(LITERAL_MODELS, 'MODEL_API_KEY=secret-value\nJUMP_PASSWORD=hunter2\nJUMP_HOST=198.51.100.10\n');
+  try {
+    const view = buildConfigView(f.snapshot);
+    const text = JSON.stringify(view);
+    assert.ok(!text.includes('sk-literal-existing-key'));
+    assert.ok(!text.includes('secret-value'));
+    assert.ok(!text.includes('hunter2'));
+    assert.equal(view.remote['JUMP_PASSWORD']?.configured, true);
+    assert.equal(view.providers[0]?.credential.kind, 'literal');
+    assert.equal(view.remote['JUMP_HOST']?.value, '198.51.100.10');
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('更新已有字面量 provider 且省略模式：默认 keep，保留 apiKey 与 headers', async () => {
+  const f = await fixture(LITERAL_MODELS);
+  try {
+    const plan = planProviderUpdate(f.snapshot, {
+      providerId: 'mine',
+      baseUrl: 'https://gw2.example/v1',
+      api: 'openai-responses',
+      modelId: 'm1',
+      modelName: 'm1 renamed',
+    });
+    const parsed = JSON.parse(plan.modelsText) as { providers: Record<string, Record<string, unknown>> };
+    assert.equal(parsed.providers['mine']?.['apiKey'], 'sk-literal-existing-key', '字面量凭证不得被覆盖为引用');
+    assert.deepEqual(parsed.providers['mine']?.['headers'], { 'X-Custom': 'keep-me' });
+    assert.equal(parsed.providers['mine']?.['baseUrl'], 'https://gw2.example/v1');
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('更新已有 provider 同时提交凭证变更但未给模式：credential_mode_required', async () => {
+  const f = await fixture(LITERAL_MODELS);
+  try {
+    assert.throws(
+      () =>
+        planProviderUpdate(f.snapshot, {
+          providerId: 'mine',
+          baseUrl: 'https://gw2.example/v1',
+          api: 'openai-responses',
+          modelId: 'm1',
+          credentialValue: 'new-secret',
+        }),
+      (error: unknown) => error instanceof ConfigServiceError && error.code === 'credential_mode_required',
+    );
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('keep 模式拒绝同时提交新值或更换变量；新 provider 不可 keep', async () => {
+  const f = await fixture(LITERAL_MODELS);
+  try {
+    assert.throws(() =>
+      planProviderUpdate(f.snapshot, {
+        providerId: 'mine',
+        baseUrl: 'https://gw.example/v1',
+        api: 'openai-responses',
+        modelId: 'm1',
+        credentialMode: 'keep',
+        credentialValue: 'x',
+      }),
+    );
+    assert.throws(() =>
+      planProviderUpdate(f.snapshot, {
+        providerId: 'brandnew',
+        baseUrl: 'https://gw.example/v1',
+        api: 'openai-responses',
+        modelId: 'm1',
+        credentialMode: 'keep',
+      }),
+    );
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('新建 provider 默认 reference，生成默认变量名并给出未设置警告', async () => {
+  const f = await fixture({ providers: {} });
+  try {
+    const plan = planProviderUpdate(f.snapshot, {
+      providerId: 'newprov',
+      baseUrl: 'https://gw.example/v1',
+      api: 'openai-responses',
+      modelId: 'm1',
+    });
+    const parsed = JSON.parse(plan.modelsText) as { providers: Record<string, Record<string, unknown>> };
+    assert.equal(parsed.providers['newprov']?.['apiKey'], '$FINCH_NEWPROV_API_KEY');
+    assert.match(plan.warning ?? '', /FINCH_NEWPROV_API_KEY/);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('reference 带新值写入 .env；literal 只写 models.json 且不要求 variable', async () => {
+  const f = await fixture({ providers: {} }, '');
+  try {
+    const refPlan = planProviderUpdate(f.snapshot, {
+      providerId: 'p',
+      baseUrl: 'https://gw.example/v1',
+      api: 'openai-responses',
+      modelId: 'm1',
+      credentialMode: 'reference',
+      credentialVar: 'MY_KEY',
+      credentialValue: 'sk-new-value-1234567890',
+    });
+    assert.match(refPlan.envText, /MY_KEY=sk-new-value-1234567890/);
+
+    const litPlan = planProviderUpdate(f.snapshot, {
+      providerId: 'p',
+      baseUrl: 'https://gw.example/v1',
+      api: 'openai-responses',
+      modelId: 'm1',
+      credentialMode: 'literal',
+      credentialValue: 'sk-literal-new-1234567890',
+    });
+    const parsed = JSON.parse(litPlan.modelsText) as { providers: Record<string, Record<string, unknown>> };
+    assert.equal(parsed.providers['p']?.['apiKey'], 'sk-literal-new-1234567890');
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('literal 拒绝 ! 命令、变量模板与换行；变量碰撞 409', async () => {
+  const f = await fixture({
+    providers: {
+      other: { baseUrl: 'https://a.example/v1', api: 'openai-responses', apiKey: '$SHARED_KEY', models: [{ id: 'm' }] },
+    },
+  });
+  try {
+    for (const bad of ['!echo hi', '$FOO', 'line\nbreak']) {
+      assert.throws(() =>
+        planProviderUpdate(f.snapshot, {
+          providerId: 'p',
+          baseUrl: 'https://gw.example/v1',
+          api: 'openai-responses',
+          modelId: 'm1',
+          credentialMode: 'literal',
+          credentialValue: bad,
+        }),
+      );
+    }
+    assert.throws(
+      () =>
+        planProviderUpdate(f.snapshot, {
+          providerId: 'p',
+          baseUrl: 'https://gw.example/v1',
+          api: 'openai-responses',
+          modelId: 'm1',
+          credentialMode: 'reference',
+          credentialVar: 'SHARED_KEY',
+        }),
+      (error: unknown) => error instanceof ConfigServiceError && error.code === 'credential_var_conflict',
+    );
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('网关限制：非回环 http 拒绝，回环 http 允许', async () => {
+  const f = await fixture({ providers: {} });
+  try {
+    assert.throws(() =>
+      planProviderUpdate(f.snapshot, {
+        providerId: 'p',
+        baseUrl: 'http://gw.example/v1',
+        api: 'openai-responses',
+        modelId: 'm1',
+      }),
+    );
+    const ok = planProviderUpdate(f.snapshot, {
+      providerId: 'p',
+      baseUrl: 'http://127.0.0.1:3425/v1',
+      api: 'openai-responses',
+      modelId: 'm1',
+    });
+    assert.match(ok.modelsText, /127\.0\.0\.1/);
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('.env 白名单：允许八键/限额/引用变量，拒绝未知键与非法值', async () => {
+  const f = await fixture(REFERENCE_MODELS, 'MODEL_API_KEY=x\n');
+  try {
+    const ok = planEnvUpdate(f.snapshot, { JUMP_HOST: '198.51.100.20', MAX_QUERY_COUNT: '30', MODEL_API_KEY: 'new-key' });
+    assert.match(ok.envText, /JUMP_HOST=198\.51\.100\.20/);
+    assert.throws(() => planEnvUpdate(f.snapshot, { TARGET_HOST: '198.51.100.1' }));
+    assert.throws(() => planEnvUpdate(f.snapshot, { JUMP_HOST: 'not-an-ip' }));
+    assert.throws(() => planEnvUpdate(f.snapshot, { JUMP_PORT: '70000' }));
+    assert.throws(() => planEnvUpdate(f.snapshot, { MAX_QUERY_COUNT: '9999' }));
+  } finally {
+    await f.cleanup();
+  }
+});
+
+test('reference 更换已有变量必须显式确认', async () => {
+  const f = await fixture(REFERENCE_MODELS);
+  try {
+    assert.throws(() =>
+      planProviderUpdate(f.snapshot, {
+        providerId: 'mine',
+        baseUrl: 'https://gw.example/v1',
+        api: 'openai-responses',
+        modelId: 'm1',
+        credentialMode: 'reference',
+        credentialVar: 'OTHER_VAR',
+      }),
+    );
+    const ok = planProviderUpdate(f.snapshot, {
+      providerId: 'mine',
+      baseUrl: 'https://gw.example/v1',
+      api: 'openai-responses',
+      modelId: 'm1',
+      credentialMode: 'reference',
+      credentialVar: 'OTHER_VAR',
+      confirmCredentialVarChange: true,
+      credentialValue: 'value-for-other-var',
+    });
+    assert.match(ok.modelsText, /\$OTHER_VAR/);
+    assert.match(ok.envText, /OTHER_VAR=value-for-other-var/);
+  } finally {
+    await f.cleanup();
+  }
+});

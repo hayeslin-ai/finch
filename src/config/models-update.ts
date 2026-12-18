@@ -8,6 +8,14 @@
  * 凭证不进本文件：API Key 只写 `.env`，此处只保存 `$变量引用`。
  */
 
+/**
+ * 凭证模式联合类型（D8 / H13）。
+ * - keep：保留原 apiKey 字段存在/缺失状态与既有 headers（仅已存在 provider 合法）；
+ * - reference：写 `$VAR`（新 provider 的默认）；
+ * - literal：显式提交新值，仅写 models.json。
+ */
+export type CredentialMode = 'keep' | 'reference' | 'literal';
+
 /** 单个 provider 的非敏感字段。 */
 export interface ProviderDraft {
   readonly providerId: string;
@@ -15,8 +23,14 @@ export interface ProviderDraft {
   readonly api: string;
   readonly modelId: string;
   readonly modelName: string;
-  /** 凭证变量名，例如 MODEL_API_KEY；写入为 `$NAME`。 */
-  readonly credentialVar: string;
+  /** 凭证变量名，例如 MODEL_API_KEY；写入为 `$NAME`。keep/literal 模式可省略。 */
+  readonly credentialVar?: string;
+  /** 凭证模式；省略按 D8 规则推导。 */
+  readonly credentialMode?: CredentialMode;
+  /** literal 模式的新凭证值；或 reference 模式下同时写入 .env 的新值。永不返回给客户端。 */
+  readonly credentialValue?: string;
+  /** 显式更换已有引用变量时的确认标记。 */
+  readonly confirmCredentialVarChange?: boolean;
   readonly contextWindow?: number;
   readonly maxTokens?: number;
 }
@@ -42,11 +56,55 @@ export function parseModelsContent(content: string): ModelsDocument {
   return document;
 }
 
+/** 把 provider 名称规范化为默认凭证变量名：FINCH_<PROVIDER>_API_KEY。 */
+export function defaultCredentialVar(providerId: string): string {
+  const normalized = providerId
+    .toUpperCase()
+    .replace(/[^A-Z0-9]+/g, '_')
+    .replace(/^_+|_+$/g, '');
+  return `FINCH_${normalized === '' ? 'PROVIDER' : normalized}_API_KEY`;
+}
+
+/** 推导凭证模式（D8）：省略时更新已有 provider 默认 keep，新 provider 默认 reference。 */
+export function resolveCredentialMode(
+  document: ModelsDocument,
+  draft: ProviderDraft,
+): { readonly mode: CredentialMode } | { readonly error: 'credential_mode_required' } {
+  if (draft.credentialMode !== undefined) {
+    return { mode: draft.credentialMode };
+  }
+  const existing = document.providers[draft.providerId];
+  const exists = typeof existing === 'object' && existing !== null && !Array.isArray(existing);
+  if (!exists) {
+    return { mode: 'reference' };
+  }
+  // 已是 keep 语义；但显式提交了凭证变更字段必须要求显式模式。
+  const submittedChange =
+    (draft.credentialValue !== undefined && draft.credentialValue !== '') ||
+    (draft.credentialVar !== undefined &&
+      draft.credentialVar !== '' &&
+      !isExistingReference(existing as Record<string, unknown>, draft.credentialVar));
+  if (submittedChange) {
+    return { error: 'credential_mode_required' };
+  }
+  return { mode: 'keep' };
+}
+
+function isExistingReference(provider: Record<string, unknown>, variable: string): boolean {
+  const apiKey = provider['apiKey'];
+  return typeof apiKey === 'string' && apiKey === `$${variable}`;
+}
+
 /**
  * 合并 provider 配置。
  *
  * 只覆盖本向导负责的字段；同 provider 下用户自定义的其他字段与
  * 其他模型条目保持不动。
+ *
+ * 凭证按 D8 联合类型处理：
+ * - keep：保留原 apiKey 字段的存在/缺失状态与既有 headers；不要求 credentialVar；
+ * - reference：写 `$VAR`；
+ * - literal：写显式新值，仅进入 models.json。
  */
 export function upsertProvider(document: ModelsDocument, draft: ProviderDraft): ModelsDocument {
   const existing = document.providers[draft.providerId];
@@ -54,6 +112,9 @@ export function upsertProvider(document: ModelsDocument, draft: ProviderDraft): 
     typeof existing === 'object' && existing !== null && !Array.isArray(existing)
       ? (existing as Record<string, unknown>)
       : {};
+
+  const mode: CredentialMode =
+    draft.credentialMode ?? (typeof existing === 'undefined' ? 'reference' : 'keep');
 
   const models = Array.isArray(provider['models']) ? [...(provider['models'] as unknown[])] : [];
   const modelEntry: Record<string, unknown> = {
@@ -82,10 +143,19 @@ export function upsertProvider(document: ModelsDocument, draft: ProviderDraft): 
     ...provider,
     baseUrl: draft.baseUrl,
     api: draft.api,
-    // 只存变量引用，绝不写真实密钥。
-    apiKey: `$${draft.credentialVar}`,
     models,
   };
+
+  if (mode === 'reference') {
+    // 只存变量引用，绝不写真实密钥。
+    nextProvider['apiKey'] = `$${draft.credentialVar ?? defaultCredentialVar(draft.providerId)}`;
+  } else if (mode === 'literal') {
+    if (draft.credentialValue === undefined || draft.credentialValue === '') {
+      throw new Error('literal 模式必须显式提交非空的新凭证值');
+    }
+    nextProvider['apiKey'] = draft.credentialValue;
+  }
+  // keep：不触碰 apiKey 与 headers，保留字段存在/缺失状态。
 
   return {
     ...document,
@@ -113,8 +183,11 @@ export function validateProviderDraft(draft: ProviderDraft): readonly string[] {
   if (draft.modelId.trim() === '') {
     problems.push('模型 ID 不能为空');
   }
-  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(draft.credentialVar)) {
-    problems.push('凭证变量名必须以字母或下划线开头');
+  if (draft.credentialMode !== 'keep' && draft.credentialMode !== 'literal') {
+    const variable = draft.credentialVar ?? '';
+    if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(variable)) {
+      problems.push('凭证变量名必须以字母或下划线开头');
+    }
   }
   for (const [label, value] of [
     ['contextWindow', draft.contextWindow],

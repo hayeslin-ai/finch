@@ -88,6 +88,8 @@ export async function runProviderWizard(paths: AppPaths, io: WizardIo): Promise<
       modelId,
       modelName,
       credentialVar,
+      // 向导始终显式写入 $credentialVar 引用（保持既有 CLI 行为）。
+      credentialMode: 'reference',
       ...(contextRaw === '' ? {} : { contextWindow: Number(contextRaw) }),
       ...(maxTokensRaw === '' ? {} : { maxTokens: Number(maxTokensRaw) }),
     };
