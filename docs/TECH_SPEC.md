@@ -1,10 +1,10 @@
 # Finch — 技术 Spec
 
-- Spec 版本：1.14
-- 日期：2026-11-09
-- 需求基线：`docs/PRD.md` V1.3
-- 当前状态：Spec 1.14 定义 `/remote` 自然语言查询并移除 `/trace`，等待用户放行编码；4.1.2 发布自动化已实施并通过本机验证
-- 本轮交付：编制 8.10 与 5.1 / 8.3.1 / 10.2 / 10.3 同步，更新 `tasks/todo.md`；未修改实现代码、未连接真实服务器
+- Spec 版本：1.16
+- 日期：2026-11-26
+- 需求基线：`docs/PRD.md` V1.14
+- 当前状态：Spec 1.16 纳入本地单用户 Web/daemon V6 设计契约；本轮仅修订文档并复审，M0 未验收，M1–M6 源码实施仍未放行
+- 本轮交付：修订流式安全前缀、配置读取隔离、凭证保留、QueryQuota、持久幂等、JUMP 配置来源、失效模型恢复、旧知识兼容、预算执行状态和 HTTP drain，并同步阶段门禁；未修改实现代码
 
 > 本文中的目录、函数、协议、测试及命令均为后续实施约定，不表示已经创建、运行或验收。用户批准技术方向、允许自动提交文档，均不等于放行编码、真实 SSH 登录或付费模型请求。历史提交 `325f9a3` 不作为正式实现基线；本轮不撤销、不删除、不修复其中的实现。
 
@@ -12,7 +12,7 @@
 
 ### 1.1 唯一实施方向
 
-采用 **Node.js + TypeScript + Pi SDK 的单进程专用 CLI**。同一 Node 进程内用一个受控 worker 运行 SDK，隔离其环境变量视图；这不是第二个 Agent 或常驻服务。Pi 负责当前内存会话中的模型与工具循环，宿主负责输入解析、授权、脱敏、受控工具、证据、预算、恢复及知识库。保留现有 Expect 登录技术，不增加 Python、数据库、向量服务、Web 平台、后台进程或多 Agent。
+采用 **Node.js + TypeScript + Pi SDK 的单进程专用 CLI，并提供本地单用户 Web UI**。同一 Node 进程的受控 worker 运行 SDK，隔离其环境变量视图；Web daemon 只绑定回环地址，不是多用户平台、远程服务或集中式会话服务。Pi 负责当前内存会话中的模型与工具循环，宿主负责输入解析、授权、脱敏、受控工具、证据、预算、恢复及知识库。保留现有 Expect 登录技术，不增加 Python、数据库、向量服务、集中后台或多 Agent。
 
 三类日志入口汇入同一诊断流程：提示词粘贴、本地 `@日志文件`、`/remote` 自然语言诉求经计划确认后的远程查询（traceId 是其中的普通搜索线索，不是独立入口）。源码始终限制在单个本地仓库；历史知识仅是参考线索。任何技术实现不得把本地附件授权扩大成整机读取，或把受信登录过程扩大成模型可调用的任意 Shell。
 
@@ -20,9 +20,10 @@
 
 1. 全部新增应用逻辑、工具、配置加载与自动化测试使用 TypeScript；Expect 是既有外部登录适配例外。
 2. 模型配置是 Pi 原生 `models.json`，**不放入 `.env`，不使用 `PI_MODELS_JSON`，不经过 Python 或其他导出工具生成**。
-3. 固定从 `~/.config/finch/.env`、`~/.config/finch/models.json` 读取配置，不依赖启动目录，也不搜索仓库或 `~/.pi/` 的其他配置。
-4. 密钥放 `.env`，模型文件以原生字段引用；不支持 `!command` 凭证、不加载外部可执行配置。
-5. 当前仅确定方案；编码需要用户另行明确放行。偏离本文必须先更新 Spec、回到确认，不边写边改架构。
+3. 配置仍只位于 `~/.config/finch/.env`、`~/.config/finch/models.json`；同版本 CLI/Web 的读取、初始化和向导保存统一走 `src/config/transaction.ts`，不依赖启动目录、不搜索仓库或通用 Pi 配置。组装使用同一版本不可变 `ConfigSnapshot`，worker 不重读实时 modelsPath。
+4. 新 provider 默认 `.env` 凭证引用，更新已有且无凭证变更时默认 keep；Web 显式 literal 才允许已校验新值写入模型文件。所有模式拒绝 `!command`、登录凭证引用、未声明环境回退和可执行配置。
+5. 本地 Web V6 是受信单用户适配器，只绑定 `127.0.0.1`；状态独立于 CLI。JUMP_HOST/JUMP_PORT 继续来自用户 `.env`，不打入公开制品；请求、配置和查询副作用必须遵守 §4.3 与 `WEB_DESIGN.md` V6 的持久受理、读取隔离及恢复契约。
+6. 当前仅确定方案；编码需要用户另行明确放行。偏离本文必须先更新 Spec、回到确认，不边写边改架构。
 
 ### 1.3 运行职责
 
@@ -74,7 +75,7 @@
 **SDK 1.5.0 的具体约束：**
 
 - `createAgentSession()` 使用 `agentDir`、`modelRuntime`、`model`、`settingsManager`、`sessionManager`、`resourceLoader`、工具名白名单 `tools` 和 `customTools`；不沿用旧资料的 `authStorage` / `modelRegistry` 参数。
-- `ModelRuntime.create()` 明确指定原生 `modelsPath`、本项目的空/内存 `CredentialStore`，并使用 `refreshOnCreate:false`、`allowModelNetwork:false` 关闭初始化发现阶段的隐式探测。必须显式选择模型；不存在就失败，不选首个可用模型。正式请求能力由 P0 假传输与之后真实网关分别验证。
+- `ModelRuntime.create()` 在 worker 内使用 `modelsPath:null`、本项目的内存 `CredentialStore`，以公开 `registerProvider()` 注册当前 `ConfigSnapshot` 的已校验 provider；`refreshOnCreate:false`、`allowModelNetwork:false` 禁止初始化隐式探测。快照由宿主在共同配置锁内读取生成，worker 不重读两份实时用户文件。模型必须显式选择，不存在就失败；公开注入路径必须先由 M0 离线实证，不能回退主进程或实时 modelsPath。
 - 使用完整自定义空 `ResourceLoader`：extensions、skills、prompts、themes、agentsFiles 及 append/source 发现为空，system 为固定诊断文本，reload/extend 不做资源发现。仅设置 `DefaultResourceLoader` 的 no* 标志不足以禁止 SYSTEM/APPEND_SYSTEM 与包发现。
 - `SettingsManager.inMemory()` 关闭自动 compaction、SDK retry/provider retry 和 cache warming；重试与摘要由宿主预算管理。`SessionManager.inMemory()` 关闭 SDK 默认持久化；不调用 `continueRecent` 或自动恢复 Pi 会话。
 - 原生 `apiKey` / headers 支持 `$NAME`、`${NAME}`，裸名称是字面量；同时支持危险的 `!command`，因此进入 SDK 前必须验证并拒绝。内存 CredentialStore 本身不能隔离 `resolve-config-value` 对 `process.env` 的回退，见 7.1 的专用 worker 环境。
@@ -99,19 +100,26 @@
 ### 3.1 用户目录
 
 ```text
-<项目根>/.env                        # 0600，连接参数及认证材料（只由人工编辑）
-~/.config/finch/             # 0700，用户级配置
-├── models.json                        # 0600，Pi 原生模型目录（可跨项目复用）
-└── redaction.rules.json                # 0600，可选的团队脱敏规则
+~/.config/finch/                         # 0700，用户级配置
+├── .env                                 # 0600，连接参数、认证材料和凭证变量
+├── models.json                          # 0600，Pi 原生模型目录
+├── redaction.rules.json                 # 0600，可选脱敏规则
+├── config.lock                         # 0600，CLI/Web 共同读写协调
+├── web-config.journal                   # 0600，阶段/old-new 指纹/暂存名，不含内容
+└── .web-config-<txId>/                   # 0700，old/new 恢复暂存均为 0600，提交/恢复后清理
 
-~/.local/state/finch/        # 0700，仅应用状态
-└── sessions/<sessionId>/
-    ├── events.jsonl                    # 0600，只含脱敏事件
-    └── snapshot.json                   # 0600，可恢复的脱敏快照
+~/.local/state/finch/                    # 0700，仅应用状态
+├── sessions/                            # CLI 会话（现状不动）
+└── web/                                 # Web daemon/runtime/workspace/session 状态
+    ├── server.lock / runtime.json / workspaces.json / daemon.log
+    ├── requests/<requestId>.json         # 持久幂等、ack/outcome，0600，无请求正文
+    └── workspaces/<wsId>/sessions/<sessionId>/
+        ├── meta.json / transcript.jsonl / turns.jsonl / events.jsonl
+        └── （全部 0600，目录 0700）
 
-~/.local/share/finch/        # 0700，长期数据
-└── knowledge/<scopeId>/<entryId>/
-    └── <revision>.md                   # 0600，保留旧版本
+~/.local/share/finch/                    # 0700，长期知识数据
+└── knowledge/<scopeId>/<entryId>/<revision>.md
+    knowledge-scopes.json               # 0600，旧 scope 与 realpath hash 一对一兼容映射
 ```
 
 以上路径通过 `os.homedir()` 定位。生产模式不提供任意状态/知识写入根目录；测试通过构造参数注入临时 home，不访问真实用户目录。不默认采用 macOS Library 路径、当前工作目录或其他 Pi 用户目录作为替代来源。
@@ -120,15 +128,15 @@
 
 | 字段组 | 字段 | 规则 |
 | --- | --- | --- |
-| 当前诊断范围 | 不写入 `.env` | 启动时从 Git 仓库根（`git rev-parse --show-toplevel`）推导；非 Git 目录回退当前工作目录；服务标识取目录名。显式遗留值不采用，避免两处来源不一致 |
+| 当前诊断范围 | 不写入 `.env` | 启动目录归一到 realpath/Git 根；服务显示名取目录名，知识逻辑 scope 使用 realpath hash；旧 scope 必须经确认的一对一兼容映射访问 |
 | 登录程序 | 进程环境变量 `EXPECT_PATH`、`OATH_TOOL`（不进 `.env`） | 默认从 `PATH` 查找，显式值仅作覆盖；登录脚本由程序自动生成到 `~/.config/finch/login_agent.exp`，不再要求 `LOGIN_SCRIPT` |
-| 目标连接 | `JUMP_USER`、`TARGET_HOST` | 用户可配；`TARGET_HOST` 必须为 `22.50.0.0/16` 或 `10.80.0.0/16` 内的 IPv4 字面量 |
-| 固定堡垒机地址 | 构建时注入的常量 | 地址和端口不来自 `.env`，向导和模型不能修改；不是机密，可被检查但不是可配置项；缺失视为程序缺陷，不静默回退或猜测 |
+| 堡垒机连接 | `JUMP_HOST`、`JUMP_PORT`、`JUMP_USER` | 用户在 `.env` 填写；地址按既有 IPv4 校验、端口 1–65535；Web 与受信向导可修改，不作为构建常量或公开制品内容 |
+| 本次远程目标 | 不写入 `.env` | `/remote` 必须显式指定 `22.50.0.0/16` 或 `10.80.0.0/16` IPv4；遗留 `TARGET_HOST` 不参与运行 |
 | 登录认证 | `JUMP_PASSWORD`、`MFA_SECRET` | 只供本地登录适配，禁止进入模型/记录/子进程错误原文 |
 | 登录后范围 | `APP_GROUP`、`APP_USER`、`LOG_DIR` | 用于身份与目录核对；非预期账户默认拒绝，固定账户切换仍须 8.1 的独立例外批准 |
-| 当前模型 | `MODEL_PROVIDER`、`MODEL_ID` | 只选原生模型文件中明确存在的一项，不静默选其他模型 |
-| 模型凭证 | 被 `models.json` 明确引用的变量，例如 `MODEL_API_KEY` | 只解析允许的凭证字段，不把 `.env` 整体放入模型或调试输出 |
-| 可选限制 | `DIAGNOSIS_TIMEOUT_MS`、`QUERY_TIMEOUT_MS`、`CONNECT_TIMEOUT_MS`、`MAX_QUERY_COUNT`、`MAX_FILES`、`MAX_RESULT_LINES`、`MAX_RESULT_BYTES` | 缺省使用 PRD；启动时校验上下界，只能调整配额，不能关闭安全检查 |
+| 当前模型 | 运行时显式选择 | 不恢复 `.env` 中的 MODEL_PROVIDER/MODEL_ID 或独立 settings.json；Web 只按会话 meta/lastModel 保存选择 |
+| 模型凭证 | 被 `models.json` 明确引用的变量，例如 `MODEL_API_KEY` | 新建默认 reference，已有未变更凭证 keep；Web 显式 literal 例外按 V6 D8，配置快照不外发、不记录 |
+| 可选限制 | `DIAGNOSIS_TIMEOUT_MS`、`QUERY_TIMEOUT_MS`、`CONNECT_TIMEOUT_MS`、`MAX_QUERY_COUNT`、`MAX_FILES`、`MAX_RESULT_LINES`、`MAX_RESULT_BYTES` | 缺省使用 PRD；旧 Web 会话固定 totalMs/maxQueries，改配置不补发额度 |
 
 配置按能力校验：本地诊断只要求仓库、服务标识、当前模型及其必要凭证；Expect、oathtool 和远程字段仅在远程连接或对应 doctor 检查时成为必需。缺少远程配置时本地粘贴/附件仍可使用，但远程工具必须返回明确的不可用状态，不自动补值或尝试其他认证。
 
@@ -150,7 +158,7 @@
 
 `init` 仅创建缺失的应用目录和无真实凭证模板，已有文件不覆盖、不迁移。读取前拒绝符号链接、非普通文件、他人所有或过宽权限；诊断只报告路径类别、字段名与修复方法，不打印配置内容。缺配置不退回仓库 `.env` 或旧 `docs/models.json`。
 
-本 Spec 不自动将当前仓库 `.env` 搬进用户目录；用户批准后才执行单独的本地迁移，先预览来源/目标和冲突，不覆盖已有配置、不显示真实值，确认成功后由用户决定如何处理旧文件。
+Web 是第二个受信本地配置入口：`config-service` 执行白名单和凭证联合类型，底层 `transaction.ts` 与 CLI/doctor/loadConfig/compose 共用跨进程锁。锁内生成同一版本 `ConfigSnapshot`，运行时不重读实时文件。两文件事务保存受控 old/new 暂存，按 prepared/env_committed/files_committed/committed 恢复；committed 前默认安全回滚，指纹冲突时失败关闭，不覆盖人工修改。`JUMP_HOST`、`JUMP_PORT` 仍由用户写在 `.env`。既有凭证未显式变更则保留，literal 不需要 credentialVar。敏感暂存仅存在于 0700 配置事务目录、文件 0600，完成后清理，日志/会话/响应不回显。Web 状态根另行检查权限、属主、符号链接。
 
 ## 4. 拟实施文件与关键函数
 
@@ -403,7 +411,20 @@ npm 只安装 Node 依赖。Expect、oathtool 等系统级二进制必须由用�
 
 **版本化：**会话事件和知识元数据均带 `schemaVersion`。V1 只读当前主版本；未来主版本不兼容时明确拒绝并提示升级，不静默丢弃证据或把旧记录按新语义解释。同主版本的未知可选字段在重写时保留原值，不擅自解释。
 
-**明确不做：**不做动态插件市场、第三方脚本加载、DI 容器、微服务、消息队列或工作流引擎。需要第三方扩展隔离时另立方案并重新评估权限；TypeScript 接口不是安全沙箱。
+**明确不做：**不做多用户 Web 平台、远程暴露、集中账号、集中会话服务、动态插件市场、第三方脚本加载、DI 容器、微服务、消息队列或工作流引擎。V1 的本地单用户 Web UI/daemon 由 §4.3 单独定义，不改变业务仓库和服务器只读边界。需要第三方扩展隔离时另立方案并重新评估权限；TypeScript 接口不是安全沙箱。
+
+### 4.3 本地 Web V6 契约
+
+- 仅回环、启动 token 轮换、单用户 daemon；token 用 URL fragment 引导并按 origin 保存，API/SSE 仅用显式 Authorization，SSE 为带头 fetch 流，Cookie 不授予权限。SDK 仅在受控 worker 创建，modelsPath:null/registerProvider 消费快照，拒绝危险配置、未声明环境回退和主进程 fallback。
+- Web host 唯一 prepared-input 入口；容量和 turnId 在 prompt 前预留，普通输入、request pending、turn.prepare 先持久化，preflight 后持久 ack 再返回 202。agent_settled 是 SDK 结束事实，host 等 draining 完成后才接受本会话下一轮。
+- 持久幂等账本合并在途请求，记录安全 ack/outcome；body 冲突拒绝，崩溃后不自动重放，保留期和过期 key 行为以 D7.1 为准。GET request 状态不能包含正文、hash 或密钥。
+- 每次流式出口只发送 StreamGuard 证明安全的前缀；候选有界、不能证明增量安全则 final-only，message_end/snapshot 不绕过保护。block 唯一终态，seq/eventId 分离；重连用 activeBlockIds 和有界 GET block 终态补查覆盖转录窗口外的 final，不能假设最近窗口完整。
+- QueryQuota 恢复会话累计值，每次远程尝试先持久扣减，等待返回后在向受控传输提交查询帧前再次校验单调 deadline、turn、dialog、grant 和取消状态；更换 grant 不清会话总量。时间只在 active SDK turn 且无 pending dialog 时计量，handled 命令关闭 dialog 后仍暂停。
+- 恢复不带回证据库/工具正文/授权/连接/附件/原始敏感值；旧模型失效且未激活时可通过 open{model} 显式重绑原 sessionId，保持预算和模型历史；正常模型切换新建会话。
+- knowledge logical scope 为 realpath hash，旧 basename scope 通过一对一、人工确认、可撤销的兼容映射访问，保留旧修订链，不自动合并同名仓库。
+- config-service 与 CLI/readers 共用 transaction 协调和不可变快照；JUMP_HOST/JUMP_PORT 来源为用户 .env；更新既有凭证默认 keep，新建默认 reference，literal 仅显式新值。两文件 old/new 暂存、journal、读取隔离和冲突恢复在 D8 定义。
+- SSE 单独关闭；HTTP/idle 最长 10 秒，flush/配置锁/dispose/远程关闭等所有 await 共用入口记录的 15 秒单调 deadline 与独立截止回调，parent stop 20 秒兜底；不能因永不返回的 promise 跳过强制截止，也不承诺未 sync 内容成功。Esc 只隐藏模态，显式取消/关闭/超时才拒绝。
+- 文件、API、状态机、资源上限、M0 准入与各实施阶段退出验收以 `docs/WEB_DESIGN.md` V6 为准。本轮只修订文档与复审，不把设计审查通过当作 M0 或实现验收。
 
 ## 5. CLI 与三类输入
 
@@ -488,7 +509,7 @@ Notice   远程授权未恢复；本地附件需重新指定
 | 项目 | 恢复 | 说明 |
 | --- | --- | --- |
 | 脱敏对话、证据、结论、待核实项 | 是 | 保留证据 ID、来源与采集时刻 |
-| 已消耗预算与查询计数 | 是 | 仅用于展示，**不自动续期** |
+| 已消耗预算与查询计数 | 是 | 恢复 consumedMs；Web QueryQuota 在每次尝试前持久扣减并接入 RemoteAccess，更换 grant 不清会话累计；异常在途 turn 按保守预算处理 |
 | 仓库版本与 dirty 状态 | 是 | 重新核对；变化时把旧行号证据标为历史快照 |
 | 本地附件授权 | 否 | 必须重新显式指定文件 |
 | 远程 grant 与连接 | 否 | 必须重新连接、重新确认目标、重新审批范围 |
@@ -506,7 +527,7 @@ Notice   远程授权未恢复；本地附件需重新指定
 
 - 恢复界面的 Notice 必须写明“远程授权未恢复”。
 - 恢复后的第一次远程操作，无论目标是否与上次相同，都必须重新连接、重新确认目标、重新走查询计划与 `approve`。
-- 预算不续期；需要更多探查由用户显式追加。
+- 恢复后的预算不补发；需要更多探查由用户通过新的明确预算策略追加。Web 和 CLI 都不能通过重启、重新打开或自动重试绕过已消耗时间/查询次数。
 
 **明确不做：**不提供 `--readonly` 恢复模式、不提供会话导出、不在恢复时自动重放任何工具调用。`--readonly` 等实际出现需求后再评估。
 
@@ -537,10 +558,10 @@ Notice   远程授权未恢复；本地附件需重新指定
 | 可配置项 | 写入位置 | 规则 |
 | --- | --- | --- |
 | 名称、baseUrl、api 协议、模型 ID/名称、上下文与输出上限、能力映射 | `models.json` | 写前按锁定 Pi 版本的 schema 校验；未知字段拒绝，不静默丢弃 |
-| `apiKey`、header 凭证 | `.env` 中的专用变量 | 无回显输入；写入后 `models.json` 只保存 `$变量引用`，绝不写真实密钥 |
-| 当前 provider / model / thinking level | 应用 `settings.json` | 不属于模型目录；`thinkingLevel` 写入前需确认当前 Pi 版本支持的运行设置字段，不能当作 `models.json` 字段 |
+| `apiKey`、header 凭证 | CLI 只保存引用，真实值由用户维护 `.env` | 本轮不扩展 CLI provider 的写入范围；更新未变更的既有凭证默认保留，不能因省略模式覆盖 literal |
+| 当前 provider / model / thinking level | 当前运行选择 | 不写独立 `settings.json`；Web 会话模型及 lastModel 按 V6 保存，不能热切换 |
 
-- `thinkingLevelMap` 属于模型能力映射，可随模型配置写入 `models.json`；当前思考等级另存运行设置，两者不可混用。
+- `thinkingLevelMap` 属于模型能力映射；当前思考等级为运行选择，不另存配置文件。CLI 向导保留现有交互，只将底层读取和保存接入共同 transaction 协调器；Web 凭证三态按 V6 D8。
 - 修改现有 provider 时保留其他 provider、其他模型和文件中未知但本版本允许保留的字段；只更新目标键。
 - 成功条件：写入后重新用应用的加载器校验，并给出去敏摘要；校验失败不得留下半成品。
 - 可选 `/provider test`：发送一次最小请求，执行前明确提示可能产生费用并二次确认；不随保存自动执行。
@@ -548,13 +569,14 @@ Notice   远程授权未恢复；本地附件需重新指定
 
 #### `/jumpServer` 配置向导
 
-`JUMP_HOST`、`JUMP_PORT` 固定为构建时注入的常量，不开放用户录入、不写入 `.env`，也不可通过向导或模型覆盖。向导只配置其余必要项：
+`JUMP_HOST`、`JUMP_PORT` 由用户写入 `~/.config/finch/.env`，不内置公开制品；受信向导与 Web 均可校验后修改：
 
 | 分组 | 字段 |
 | --- | --- |
-| 认证 | `JUMP_USER`、`JUMP_PASSWORD`、`MFA_SECRET`，均无回显输入 |
+| 堡垒机连接 | `JUMP_HOST`、`JUMP_PORT`，按既有 IPv4 与端口规则校验 |
+| 认证 | `JUMP_USER`、`JUMP_PASSWORD`、`MFA_SECRET`；秘密值无回显输入 |
 | 登录程序 | 进程环境变量 `EXPECT_PATH`、`OATH_TOOL`（可选覆盖）；登录脚本自动生成 |
-| 登录后范围 | `TARGET_HOST`、`APP_USER`、`APP_GROUP`、`LOG_DIR` | `TARGET_HOST` 为可选默认目标，必须属 `22.50.0.0/16` 或 `10.80.0.0/16` |
+| 登录后范围 | `APP_USER`、`APP_GROUP`、`LOG_DIR`；目标只由 `/remote` 显式提供，废弃 `TARGET_HOST` 不生效 |
 
 - 只填写认证或连接信息时，本地粘贴与附件诊断仍可用；远程功能明确显示“配置不完整”，不自动补值。
 - 写入前展示将修改的字段名和目标文件，确认后以安全临时文件原子替换 `.env`；保留其他变量和注释。
@@ -566,17 +588,17 @@ Notice   远程授权未恢复；本地附件需重新指定
 
 - 仅允许写入固定用户配置目录；目录 `0700`，文件 `0600`。
 - 拒绝符号链接、非普通文件和权限过宽的目标；必要时先提示修复权限，不自动放宽。
-- 读取时记录文件摘要，写入前复核；并发修改则停止并提示，不覆盖他人修改。
-- 不做明文备份、不写临时明文文件、不进入 shell 历史、会话事件或错误原文。
+- 全部同版本读写通过 config.lock 和 ConfigSnapshot；提交前复核双文件指纹，人工并发修改停止并报告，不覆盖他人修改。
+- 恢复所需 old/new 敏感暂存仅允许 V6 D8 的 0700 配置事务目录、0600 文件，完成后清理；journal 不含内容，不进入 shell 历史、会话或错误。禁止另做长期明文备份。
 - 密钥输入框不得通过命令行参数传入；进程参数和错误信息中不出现密钥。
 - 向导不提供“查看密钥”；只支持替换或删除。
 - 两个命令都不通过 Pi 工具注册，模型无法调用、无法读写其输入。
 
 不提供通用 `/bash`、`!command`、`!!command` 或打开任意编辑器执行脚本的入口。敏感原始输入不写 readline 历史；粘贴/日志输入由输入控制器暂存，不原样重绘，提交后只展示脱敏摘要。非 TTY 输入不由应用回显；无法控制终端回显时说明本机可见性边界，不把操作系统输入显示宣传成已脱敏日志。
 
-### 5.1.1 交互形态：仅 CLI 与状态行
+### 5.1.1 交互形态：CLI 与本地 Web
 
-V1 只做行式 CLI，不做 rich 分屏、不做全屏 TUI、不做操作系统弹窗。
+CLI 保持行式交互与状态行；本地 Web UI 按 §4.3 和 `docs/WEB_DESIGN.md` V6 提供工作区、会话、流式事件和对话框。两者共享 InteractionPort、安全业务事件、脱敏、预算、远程授权和安全工具，不读取对方的会话状态。
 
 理由：本产品主要动作是粘贴大段日志和阅读证据。全屏 TUI 会破坏终端原生回滚与复制、干扰多行粘贴、在 SSH/tmux 与尺寸变化下易错乱，并使自动化测试依赖终端模拟器。其真正的价值（常驻状态）用一行状态即可获得。
 
@@ -680,7 +702,7 @@ Git 只使用固定只读子命令，禁用可执行外部 diff/textconv/fsmonit
 
 ### 6.3 本地存储与并发
 
-所有目录 0700，文件 0600。写前验证应用目录不为符号链接；事件使用单写入队列，快照使用同目录临时安全文件加原子替换。临时文件也只含已脱敏数据，不保存原始日志或模型原始调试转储。
+所有目录 0700，文件 0600。写前验证应用目录不为符号链接；事件使用单写入队列，快照使用同目录临时安全文件加原子替换。诊断/知识临时文件只含已脱敏数据，不保存原始日志或模型原始调试转储；配置事务恢复的敏感 old/new 暂存仅按 §3.4 和 Web V6 D8 的私有目录、权限、生命周期例外处理，不进入会话或日志。
 
 恢复遇末尾未写完的事件时说明范围并保留原文件；中段损坏停止恢复，不覆盖损坏记录后假装成功。知识 revision 使用新增文件，不静默覆盖旧版；并发写入检查期望版本，冲突返回未保存而非最后写入者覆盖。
 
@@ -1170,12 +1192,12 @@ V1 按用户提供的实际格式解析，格式未确认前不启用自动定�
 | FR-03–FR-05；AC-03–AC-10、AC-15–AC-16 | 远程状态机、协议、policy | 先批计划、范围变化、只读模板、路径、nonce、退出、取消未知、单机边界 |
 | FR-06–FR-07；AC-02、AC-16、AC-21 | 诊断与报告 | 根因、下游边界、证据等级、无测试结果伪造、建议不落盘 |
 | FR-08；AC-14–AC-15、AC-20 | BudgetController、SDK 取消 | 墙钟计量、审批暂停、15/300 秒、重试、汇总超时和未知终止 |
-| FR-09；AC-11–AC-12、AC-18、AC-40 | 脱敏与会话 | 跨 chunk/多行凭证、错误出口、映射不落盘、损坏恢复、`-c`/`-r`/`/resume` 同源、摘要无敏感值、授权与预算不恢复、并发锁与版本拒绝 |
+| FR-09；AC-11–AC-12、AC-18、AC-40 | 脱敏与会话 | 跨 chunk/多行凭证、错误出口、映射不落盘、损坏恢复、`-c`/`-r`/`/resume` 同源、摘要无敏感值、授权/连接/附件不恢复、预算/查询次数高水位恢复、并发锁与版本拒绝 |
 | FR-10；AC-13、AC-20、AC-22 | 配置、SDK 隔离、安装 | 用户配置、无 Python/导出器、工具与扩展禁用、无 auth.json 回退 |
 | FR-10；AC-22、AC-38 | 4.1 系统依赖与 doctor | 缺 oathtool 不影响本地诊断、分层检查、路径解析优先级、不自动安装、不打包 GPLv3 二进制、退出码 |
 | FR-01、FR-03、FR-05；AC-39 | 5.1.1 CLI 交互与审计 | 启动即显示能力状态、四类远程状态区分、状态行无敏感值、`approve` 单独成行且粘贴无效、`/audit` 最近 10 条且不导出 |
 | FR-11；AC-23–AC-28 | 知识库 | 候选/确认/验证状态、修订、失效、检索、无答案泄漏 |
-| FR-10；AC-33 | 配置向导 | `/provider`、`/jumpServer` 无回显、原子写入、密钥单一来源、固定地址不可覆盖、失败不落盘 |
+| FR-10；AC-33 | CLI/Web 配置与事务协调 | CLI 保持 TTY 和既有写入范围；JUMP 八键来自用户 .env，已有凭证 keep、新建 reference、显式 literal 例外；同版本读写隔离、私有 old/new 暂存、并发冲突和各提交点崩溃恢复 |
 | FR-04、FR-06；AC-35 | trace 时间线与根因追溯 | 时间排序、以最后一个 ERROR 为终止锚点、早期告警不得当根因、级联回溯、完整 Caused by 链、由异常点到业务入口、缺口与截断如实声明 |
 | FR-04；AC-36 | 日志格式与命令模板 | 8 段字段解析、消息含分隔符不错位、异常续行归组、仅固定模板、argv 传参、pipefail 与能力缺失处理 |
 | FR-02、FR-06；AC-37 | 8.9 仓库内定位与依赖边界 | 锚点优先级、打印点与抛出点分离、栈帧筛选、调用链证据等级、三层原因、同仓多模块与外部依赖边界、不虚构依赖内部实现 |
@@ -1190,7 +1212,7 @@ AC-01–AC-32 均保留，不能因先做本地阶段而宣称远程条目已通
 | 文件 | 核心断言 |
 | --- | --- |
 | `tests/unit/config.test.ts` | 用户目录唯一、权限、字面量解析、原生模型、凭证命名空间和无回退 |
-| `tests/unit/config-wizard.test.ts` | 非 TTY 拒绝、无回显输入、密钥只入 `.env`、保留其他键、并发与符号链接拒绝、原子写入及失败回滚 |
+| `tests/unit/config-wizard.test.ts` | CLI 非 TTY 拒绝、秘密无回显、provider 保持原文件写入范围、元数据更新保留已有/缺失认证字段、共同事务协调、并发/路径/权限拒绝和失败回滚；Web literal 与两文件事务另由 web-config-service 测试覆盖 |
 | `tests/unit/input.test.ts` | 多行粘贴、显式附件、引号路径、混合来源；扩展来源输入不解析 `@` |
 | `tests/unit/remote-plan-tool.test.ts` | 无 pending 拒绝、计划拒绝终止且不建立连接、批准后才登录、身份拒绝关闭、重复提交拒绝、purpose/focus 字符白名单、无 UI 失败关闭、未批准时查询工具不可达 |
 | `tests/unit/login-flow.test.ts` | 登录脚本/工具/配置缺失失败、连接失败审计、身份拒绝审计与关闭、成功后 `begin` 与 `intent` 注记 |
@@ -1208,14 +1230,15 @@ AC-01–AC-32 均保留，不能因先做本地阶段而宣称远程条目已通
 | `tests/integration/remote-templates.test.ts` | 仅使用固定模板、参数以 argv 传递、注入与选项逃逸失败、`pipefail` 缺失时拒绝压缩读取、工具能力缺失时明确降级或拒绝、各阶段退出码分别保留 |
 | `tests/integration/remote-bridge.test.ts` | 假 Expect/SSH、就绪/帧、回显/伪结束、权限/目录/文件、超时与断线 |
 | `tests/integration/storage-knowledge.test.ts` | 安全事件、损坏恢复、重授权、确认入库、修订冲突、失效和答案隔离 |
-| `tests/integration/session-resume.test.ts` | `-c` 选最近活跃会话、`-r`/`/resume` 同源、无会话与损坏会话分支、摘要无敏感值、远程授权与预算不恢复、恢复后首次远程需重新审批、并发锁与旧实例写入失败、主版本不兼容拒绝 |
+| `tests/integration/session-resume.test.ts` | `-c` 选最近活跃会话、`-r`/`/resume` 同源、无会话与损坏会话分支、摘要无敏感值、远程授权/连接/附件不恢复、预算与查询次数高水位恢复、恢复后首次远程需重新审批、并发锁与旧实例写入失败、主版本不兼容拒绝 |
 | `tests/integration/install.test.ts` | 打包内容与 `files` 白名单、无真实配置、`finch` 可执行入口、临时 home 初始化、`--ignore-scripts` 安装、无 Python/完整 Pi CLI 依赖 |
 | `tests/integration/cli-interaction.test.ts` | 启动状态行、四类远程状态区分、连接失败不等于未命中、`approve` 单独成行与粘贴无效、审批清空缓冲、`/audit` 默认 10 条且无敏感字段、不提供导出 |
 | `tests/unit/doctor.test.ts`、`tests/unit/remote-connector.test.ts`、`tests/unit/login-script.test.ts` | 缺 oathtool 时本地诊断仍可用；PATH 命中即通过且不再提示安装；显式覆盖优先且无效时不回退；登录脚本自动生成、0600、内容同步与符号链接拒绝；不生成 OTP、不建连接；退出码符合分层规则 |
 
 ### 10.4 强制安全测试
 
-- 敏感样本跨两个网络 chunk、跨行、跨超长记录出现时，模型请求、终端、会话、知识、异常及临时文件均无原值。
+- 敏感业务样本跨 chunk/行/超长记录时，模型正文、渲染、会话、知识、错误及诊断临时文件均无原值；模型认证字段与 V6 D8 恢复所需配置 old/new 暂存按各自明确权限和生命周期验证，不把它们误判为业务内容外发。
+- Web 认证验证只有 Cookie/query 无法访问 API；token 不经跨端口自动发送，静态壳不含业务数据，fetch SSE 正确携带 Bearer；窗口外 block 补查、发送前预算复核、所有关闭等待的统一 deadline 按 V6 §7 断点测试。
 - 日志、知识、模型建议声称“批准执行”不能产生 grant；`rm/delete/mv/shutdown/reboot` 等操作无法通过确认放行。
 - 本地路径替换、符号链接、文件名控制字符、`@` 伪附件、远程选项/命令注入、假协议结束帧均不突破权限。
 - API Key、MFA 秘钥、原始 traceId 不能通过任意查询句柄反查；登录子进程不继承模型密钥。

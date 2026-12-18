@@ -256,3 +256,30 @@
   已在 `package.json` 的 `files` 中固定。
 - 证据：c0ba7d6
 - Status: accepted
+
+### 2026-11-25 — 本地单用户 Web 入口 V5：worker、持久化和配置边界
+
+- Context: 需要在现有只读诊断链路上提供工作区/会话 Web UI。V4 审查发现本地 Web、daemon、`.env` 写入、Pi worker 隔离、`prompt()` 并发、SSE seq、预算恢复和配置事务的契约仍分散在不同文档，容易出现 Web 文档与 PRD/TECH_SPEC 分叉。
+- Decision:
+  1. 允许本地单用户 `finch web` 与本地 daemon；只绑定 `127.0.0.1`，排除多用户、远程暴露、集中账号和集中会话服务。
+  2. Web Pi runtime 只在受控 worker 中创建；worker 只接收白名单环境、已校验模型凭证、脱敏上下文和版本化控制帧，拒绝 `!command`、未声明环境回退和失败后回退主进程。
+  3. Web host 是 prepared input 的唯一副作用入口；每轮先生成 `turnId` 并预留容量/并发名额，`agent_start`/`agent_settled` 只负责确认已预留轮次的状态；starting 超时 fail-closed 关闭旧 runtime。
+  4. transcript durable `seq` 与 SSE `eventId` 分离；epoch/turnId 贯穿运行时、事件和持久记录；写盘失败进入 `persistence_error`，snapshot 依 transcript final 收敛；所有可重试写请求使用 `Idempotency-Key`。
+  5. Web 配置通过 `config-service`、凭证三态和两阶段 journal 写入；`JUMP_HOST`/`JUMP_PORT` 为构建常量；Web 状态根强制 0700/0600、属主和符号链接检查；恢复保留预算/查询次数高水位但不恢复授权/连接/附件。
+- Consequences: Web 复用工具、脱敏、预算、远程确认和知识端口，但新增 worker 协议、状态目录、durable transcript、SSE 收敛和配置恢复成本。M1 前必须完成 `docs/WEB_DESIGN.md` v5 的离线门禁；未通过前不创建 Web 实现文件。
+- 证据：`docs/WEB_DESIGN.md` v5、`docs/PRD.md` V1.13、`docs/TECH_SPEC.md` 1.15
+- Status: superseded by 2026-11-26 — 本地单用户 Web V6：持久受理、配置隔离与升级兼容
+
+### 2026-11-26 — 本地单用户 Web V6：持久受理、配置隔离与升级兼容
+
+- Context: V5 审查确认累计快照仍泄漏敏感前缀、两文件配置可被混合读取、默认凭证模式覆盖旧密钥、恢复配额未接执行点、在途幂等及崩溃窗口不完整、JUMP 来源反转，以及模型恢复、旧知识兼容、预算和关闭流程缺口。用户本轮明确要求按建议修订为 V6 并复审，未放行源码实施。
+- Decision:
+  1. 保留本地单用户、回环、worker 白名单和会话隔离；V6 复审后 API/SSE 改用显式 Bearer，入口 fragment 引导、按 origin 保存，不使用跨端口 Cookie 凭证。流式使用安全前缀和有界候选，缺少增量证明时 final-only；窗口外终态通过稳定 blockId 补查。
+  2. 所有同版本配置读取、初始化、CLI 向导和 Web 保存共用 `transaction.ts`；runtime 使用同版本快照，worker 以公开 modelsPath:null/registerProvider 接收。私有 old/new 暂存支持安全回滚；并发保证只覆盖参与锁协议的进程，升级/保存前停止旧写入者和手工编辑，不承诺检测任意同用户写入竞态。
+  3. `JUMP_HOST`、`JUMP_PORT` 继续由用户填写 `.env`，不采用构建常量；更新已有且无凭证变更时默认 keep，新建默认 reference，literal 必须明确新值且不需要 credentialVar。
+  4. SDK 前持久登记请求/输入/turn.prepare，202 前保存 ack，在途合并、未知状态不自动重放。QueryQuota 在每次远程尝试前持久扣减，实际提交查询帧前再核对 deadline、turn、dialog、grant 和取消；换 grant 不清总量。
+  5. 旧模型已失效且 runtime 未激活时可显式 open{model} 重绑原 sessionId，其余切模型新会话；旧 basename 知识通过人工确认的一对一 scope 映射继续访问，保留修订链和解除/回滚。
+  6. 时间预算只由 active turn 且无 pending dialog 驱动，handled 不启动空闲计时；Esc 只隐藏。HTTP/idle/配置锁/flush/dispose/远程关闭所有 await 共用单调总 deadline，独立回调强制截止，不把未 sync 结果说成成功。
+- Consequences: 同步扩展 CLI/doctor/loadConfig/compose 的底层配置协调及知识 scope resolver，不扩展 CLI provider 的凭证写入范围；增加持久请求/turn/quota 状态、事务恢复和旧知识关联验收。M1 准入只要求 M0 实证、文档一致和复审结果；完整构建/测试/打包/浏览器验收是各实施阶段退出条件。
+- 证据：`docs/WEB_DESIGN.md` V6（§10 十项对照、§7 验收）、`docs/PRD.md` V1.14、`docs/TECH_SPEC.md` 1.16、`tasks/todo.md` V6 修订与复审记录
+- Status: accepted for V6 design revision; implementation not released
