@@ -77,9 +77,17 @@ export async function resolveWorkspaceDirectory(
   if (typeof inputPath !== 'string' || inputPath.trim() === '') {
     throw new WorkspaceError('invalid_request', '缺少工作区路径');
   }
+  // 支持输入 `~` / `~/...`：仅展开当前用户主目录前缀（不展开环境变量）。
+  const trimmed = inputPath.trim();
+  const expanded =
+    trimmed === '~'
+      ? os.homedir()
+      : trimmed.startsWith('~/')
+        ? path.join(os.homedir(), trimmed.slice(2))
+        : trimmed;
   let resolved: string;
   try {
-    resolved = await realpath(path.resolve(inputPath));
+    resolved = await realpath(path.resolve(expanded));
   } catch {
     throw new WorkspaceError('workspace_unavailable', '目录不存在或不可读');
   }

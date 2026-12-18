@@ -1775,6 +1775,38 @@ function openWorkspacePicker(): void {
   let currentPath: string | undefined;
   const pathLabel = el('div', { className: 'muted small', text: '…' });
   const list = el('div', { className: 'ws-list' });
+
+  const registerPath = (target: string): void => {
+    const trimmed = target.trim();
+    if (trimmed === '') {
+      showWarning('请输入工作区目录路径');
+      return;
+    }
+    void apiWrite('POST', '/api/workspaces', { path: trimmed }).then(async () => {
+      await refreshBootstrap();
+      drawer.classList.remove('open');
+    }).catch((error: unknown) => {
+      showWarning(error instanceof Error ? error.message : '注册失败');
+    });
+  };
+
+  // 直接输入路径：支持绝对路径与 `~/...`。
+  const pathInput = el('input', {
+    type: 'text',
+    className: 'modal-input',
+    placeholder: '输入目录路径，例如 /Users/you/workspace/repo 或 ~/workspace/repo',
+    'aria-label': '工作区目录路径',
+    spellcheck: 'false',
+    autocomplete: 'off',
+  }) as HTMLInputElement;
+  pathInput.addEventListener('keydown', (event) => {
+    const ke = event as KeyboardEvent;
+    if (ke.key === 'Enter') {
+      ke.preventDefault();
+      registerPath(pathInput.value);
+    }
+  });
+
   const load = async (target?: string): Promise<void> => {
     try {
       const result = await apiGet<{ path: string; parent: string | null; entries: Array<{ name: string; path: string }>; truncated: boolean }>(
@@ -1794,6 +1826,7 @@ function openWorkspacePicker(): void {
       pathLabel.textContent = '目录不可读';
     }
   };
+
   drawer.append(
     el(
       'div',
@@ -1801,16 +1834,28 @@ function openWorkspacePicker(): void {
       el('b', { text: '添加工作区' }),
       el('button', { className: 'icon-btn', text: '×', onClick: () => drawer.classList.remove('open') }),
     ),
+    el(
+      'div',
+      { className: 'config-form' },
+      el('label', { className: 'field' }, el('span', { text: '直接输入路径' }), pathInput),
+      el(
+        'div',
+        { className: 'modal-actions' },
+        el('button', { className: 'btn primary', text: '添加该路径', onClick: () => registerPath(pathInput.value) }),
+        el('button', {
+          className: 'btn',
+          text: '浏览该路径',
+          onClick: () => {
+            if (pathInput.value.trim() !== '') void load(pathInput.value);
+          },
+        }),
+      ),
+    ),
+    el('h4', { text: '或浏览目录' }),
     pathLabel,
     el('div', { className: 'modal-actions' }, el('button', { className: 'btn primary', text: '选择当前目录', onClick: () => {
       if (currentPath === undefined) return;
-      void apiWrite('POST', '/api/workspaces', { path: currentPath }).then(async () => {
-        await refreshBootstrap();
-        drawer.classList.remove('open');
-      }).catch((error: unknown) => {
-        showWarning(error instanceof Error ? error.message : '注册失败');
-        renderBanner();
-      });
+      registerPath(currentPath);
     } })),
     list,
   );

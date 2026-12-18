@@ -3,7 +3,7 @@
  */
 import assert from 'node:assert/strict';
 import { mkdir, mkdtemp, realpath, rm, symlink, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
 
@@ -122,5 +122,31 @@ test('移出注册表不删除磁盘；校验路径变化后不可用', async ()
     assert.equal(validity.ok, false);
   } finally {
     await rm(home, { recursive: true, force: true });
+  }
+});
+
+
+test('路径输入支持 ~ 展开；环境变量不展开；实际目录由 realpath 校验', async () => {
+  // `~` 子路径不存在 → workspace_unavailable。
+  await assert.rejects(
+    resolveWorkspaceDirectory('~/definitely-missing-finch-dir-xyz', []),
+    (e: unknown) => e instanceof WorkspaceError && e.code === 'workspace_unavailable',
+  );
+  // 环境变量不展开，按字面路径解析 → 不存在 → workspace_unavailable。
+  await assert.rejects(
+    resolveWorkspaceDirectory('$HOME', []),
+    (e: unknown) => e instanceof WorkspaceError && e.code === 'workspace_unavailable',
+  );
+  // 输入多余空白被裁剪后仍按路径解析。
+  await assert.rejects(
+    resolveWorkspaceDirectory('  /definitely/missing/finch/path  ', []),
+    (e: unknown) => e instanceof WorkspaceError && e.code === 'workspace_unavailable',
+  );
+  // 真实 home 目录通常可用：`~` 展开为 home 的 realpath（若应用保留目录冲突则允许拒绝）。
+  const resolved = await resolveWorkspaceDirectory('~', []).catch(() => undefined);
+  if (resolved !== undefined) {
+    const { realpath } = await import('node:fs/promises');
+    assert.equal(resolved.realRepoRoot, await realpath(homedir()));
+    assert.equal(resolved.id, workspaceIdOf(resolved.realRepoRoot));
   }
 });

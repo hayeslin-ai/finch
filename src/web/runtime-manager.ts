@@ -167,6 +167,8 @@ interface RuntimeEntry {
   stopping: Promise<void> | undefined;
   /** 由宿主捕获的 sendUserMessage（/remote kickoff）。 */
   capturedKickoff: string | undefined;
+  /** worker 帧处理的串行队列：保证 message-end 的持久写入先于 agent-settled 的结算。 */
+  frameTail: Promise<void>;
 }
 
 export interface RuntimeManagerHost {
@@ -693,6 +695,7 @@ export class RuntimeManager {
       aborting: false,
       stopping: undefined,
       capturedKickoff: undefined,
+      frameTail: Promise.resolve(),
     };
     entryRef.current = entry;
     // 宿主捕获的 /remote kickoff：由 handleCommand 在命令处理器返回后读取。
@@ -820,8 +823,12 @@ export class RuntimeManager {
           finish(new Error(frame.reason));
           return;
         }
-        // init 之后的事件帧也在这里接上（同一订阅）。
-        void this.onWorkerFrame(entry, frame);
+        // init 之后的事件帧按到达顺序串行处理：
+        // message-start/update/end 的持久写入必须先于 agent-settled 结算完成，
+        // 否则 meta 可能先变为 idle 而尾部 notice/终态块尚未落盘（读到的窗口不完整）。
+        entry.frameTail = entry.frameTail
+          .then(() => this.onWorkerFrame(entry, frame))
+          .catch(() => undefined);
       });
       entry.worker.onExit(() => {
         finish(new Error('worker 提前退出'));
