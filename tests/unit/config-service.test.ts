@@ -503,3 +503,40 @@ test('把模型重命名为同一 provider 内另一个已存在的模型 ID：�
     await f.cleanup();
   }
 });
+
+test('模型名称保存时去掉模型组前缀，只保留模型名', async () => {
+  const f = await fixture({ providers: {} });
+  try {
+    const plan = planProviderUpdate(f.snapshot, {
+      providerId: 'p',
+      baseUrl: 'https://gw.example/v1',
+      api: 'openai-responses',
+      modelId: 'group/md-default',
+    });
+    const parsed = JSON.parse(plan.modelsText) as { providers: Record<string, { models: Array<{ id: string; name: string }> }> };
+    assert.equal(parsed.providers['p']?.models[0]?.id, 'group/md-default');
+    assert.equal(parsed.providers['p']?.models[0]?.name, 'md-default', '未填显示名时取模型 ID 的模型名部分');
+
+    const named = planProviderUpdate(f.snapshot, {
+      providerId: 'p',
+      baseUrl: 'https://gw.example/v1',
+      api: 'openai-responses',
+      modelId: 'group/md-max',
+      modelName: 'group/md-max',
+    });
+    const parsedNamed = JSON.parse(named.modelsText) as { providers: Record<string, { models: Array<{ id: string; name: string }> }> };
+    assert.equal(parsedNamed.providers['p']?.models[0]?.name, 'md-max', '显示名带模型组前缀时也去掉前缀');
+
+    const multi = planProviderUpdate(f.snapshot, {
+      providerId: 'p',
+      baseUrl: 'https://gw.example/v1',
+      api: 'openai-responses',
+      modelId: 'dashscope-aliyuncs/kimi/kimi-k3',
+      modelName: '自定义名',
+    });
+    const parsedMulti = JSON.parse(multi.modelsText) as { providers: Record<string, { models: Array<{ id: string; name: string }> }> };
+    assert.equal(parsedMulti.providers['p']?.models[0]?.name, '自定义名', '用户自定义显示名保持不变');
+  } finally {
+    await f.cleanup();
+  }
+});

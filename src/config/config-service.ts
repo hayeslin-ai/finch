@@ -342,6 +342,14 @@ function validateLiteralValue(value: string): string | undefined {
   return undefined;
 }
 
+/** 去掉模型组前缀，只保留模型名（最后一个斜杠之后的部分）；为空时回退原值。 */
+function modelDisplayName(value: string): string {
+  const trimmed = value.trim();
+  const slash = trimmed.lastIndexOf('/');
+  const tail = slash >= 0 ? trimmed.slice(slash + 1).trim() : trimmed;
+  return tail === '' ? trimmed : tail;
+}
+
 /** 递归检查 models 文档中任何字段是否含有 `!command`。 */
 function containsCommandSyntax(value: unknown): boolean {
   if (typeof value === 'string') return value.trimStart().startsWith('!');
@@ -366,7 +374,9 @@ export function planProviderUpdate(snapshot: ConfigSnapshot, rawDraft: unknown):
   const baseUrl = str('baseUrl').trim();
   const api = str('api').trim();
   const modelId = str('modelId').trim();
-  const modelName = str('modelName').trim() === '' ? modelId : str('modelName').trim();
+  // 模型名称去掉模型组前缀，只保存模型名（例如 group/md-default → md-default）。
+  const modelNameRaw = str('modelName').trim();
+  const modelName = modelDisplayName(modelNameRaw === '' ? modelId : modelNameRaw);
   const originalModelIdRaw = str('originalModelId').trim();
   const credentialVarRaw = str('credentialVar').trim();
   const credentialModeRaw = input['credentialMode'];

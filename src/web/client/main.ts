@@ -1421,6 +1421,14 @@ async function deleteCurrent(): Promise<void> {
   }
 }
 
+/** 去掉模型组前缀，只保留模型名（最后一个斜杠之后的部分）。 */
+function stripModelGroup(value: string): string {
+  const trimmed = value.trim();
+  const slash = trimmed.lastIndexOf('/');
+  const tail = slash >= 0 ? trimmed.slice(slash + 1).trim() : trimmed;
+  return tail === '' ? trimmed : tail;
+}
+
 function openConfig(): void {
   const drawer = document.getElementById('drawer');
   if (drawer === null) return;
@@ -1495,25 +1503,14 @@ function openConfig(): void {
     const form = el('div', { className: 'config-form' });
     const fields: Record<string, HTMLInputElement | HTMLSelectElement> = {};
 
-    // 1) 提供商
-    const providerSelect = el('select', { 'aria-label': '提供商' }) as HTMLSelectElement;
-    if (hasExisting) {
-      for (const provider of config.providers) {
-        providerSelect.append(el('option', { value: provider.providerId, text: provider.providerId }));
-      }
-    } else {
-      providerSelect.append(el('option', { value: '', text: '新建 provider' }));
-    }
+    // 1) 提供商（已有配置时直接显示 provider 名称且只读；无配置时填写新名称）
     const providerInput = el('input', {
       type: 'text',
       placeholder: 'myprovider',
       'aria-label': '提供商',
     }) as HTMLInputElement;
     fields['providerId'] = providerInput;
-    form.append(
-      el('label', { className: 'field' }, el('span', { text: '提供商' }), providerSelect),
-      el('label', { className: 'field' }, el('span', { text: '提供商名称' }), providerInput),
-    );
+    form.append(el('label', { className: 'field' }, el('span', { text: '提供商名称' }), providerInput));
 
     // 2) API 协议（下拉，三种最常见协议）+ baseUrl（同一行）
     const API_OPTIONS: ReadonlyArray<readonly [string, string]> = [
@@ -1537,16 +1534,7 @@ function openConfig(): void {
       ),
     );
 
-    // 3) 凭证变量名
-    const credentialVarInput = el('input', {
-      type: 'text',
-      placeholder: 'MODEL_API_KEY（可选，reference 模式使用）',
-      'aria-label': '凭证变量名',
-    }) as HTMLInputElement;
-    fields['credentialVar'] = credentialVarInput;
-    form.append(el('label', { className: 'field' }, el('span', { text: '凭证变量名' }), credentialVarInput));
-
-    // 4) 密钥
+    // 3) 密钥（直接保存到 models.json）
     const credentialValueInput = el('input', {
       type: 'password',
       placeholder: '输入密钥（直接保存到 models.json）',
@@ -1599,28 +1587,14 @@ function openConfig(): void {
       ),
     );
 
-    // 模型显示名与凭证模式收在“更多选项”中：凭证模式决定密钥如何保存。
-    const modelNameInput = el('input', { type: 'text', placeholder: '模型显示名', 'aria-label': '模型显示名' }) as HTMLInputElement;
+    // 模型显示名（保存时去掉模型组前缀，只保留模型名）。
+    const modelNameInput = el('input', {
+      type: 'text',
+      placeholder: '模型显示名（留空或填 ID 时自动取模型名）',
+      'aria-label': '模型显示名',
+    }) as HTMLInputElement;
     fields['modelName'] = modelNameInput;
-    const modeSelect = el('select', {}) as HTMLSelectElement;
-    const MODE_LABELS: ReadonlyArray<readonly [string, string]> = [
-      ['', '自动推导（默认）'],
-      ['keep', 'keep（保留原凭证，不改 apiKey）'],
-      ['reference', 'reference（模型写 $变量引用）'],
-      ['literal', 'literal（密钥直接写入 models.json）'],
-    ];
-    for (const [mode, label] of MODE_LABELS) {
-      modeSelect.append(el('option', { value: mode, text: label }));
-    }
-    form.append(
-      el(
-        'details',
-        { className: 'advanced-options' },
-        el('summary', { text: '更多选项（模型显示名、凭证模式）' }),
-        el('label', { className: 'field' }, el('span', { text: '模型显示名（可选）' }), modelNameInput),
-        el('label', { className: 'field' }, el('span', { text: '凭证模式' }), modeSelect),
-      ),
-    );
+    form.append(el('label', { className: 'field' }, el('span', { text: '模型显示名（可选，保存时去掉模型组前缀）' }), modelNameInput));
 
     /** 写入 API 下拉：已有 provider 的非标准协议追加为额外选项，避免编辑时被覆盖。 */
     const setApiSelect = (value: string): void => {
@@ -1708,9 +1682,6 @@ function openConfig(): void {
       providerInput.readOnly = true;
       baseUrlInput.value = provider.baseUrl;
       setApiSelect(provider.api);
-      if (provider.credential.kind === 'reference') {
-        credentialVarInput.value = provider.credential.variable;
-      }
       // 已存在模型：只允许从现有模型中选择并修改，不允许新建。
       modelIdInput.readOnly = true;
       if (provider.models.length > 0) {
@@ -1726,20 +1697,20 @@ function openConfig(): void {
       statusLine.textContent = '';
     };
 
-    providerSelect.addEventListener('change', () => fillFromProvider(providerSelect.value));
     modelSelect.addEventListener('change', () => {
       const value = modelSelect.value;
       if (value === '' || value.startsWith('__disabled__')) return;
       modelIdInput.value = value;
-      const provider = config.providers.find((item) => item.providerId === providerSelect.value);
+      const activeProviderId = providerInput.value.trim();
+      const provider = config.providers.find((item) => item.providerId === activeProviderId);
       const model = provider?.models.find((item) => item.id === value);
       if (model !== undefined) {
         // 已有模型：回填其参数供修改。
-        fillFromModel(providerSelect.value, value);
+        fillFromModel(activeProviderId, value);
       } else {
         // 上游新模型：覆盖修改当前编辑目标的 id/name（不新增模型对象）；
         // 清空名称/上下文窗口/输出上限由用户填写。
-        modelNameInput.value = value;
+        modelNameInput.value = stripModelGroup(value);
         contextWindowInput.value = '';
         maxTokensInput.value = '';
         if (hasExisting) {
@@ -1754,25 +1725,25 @@ function openConfig(): void {
       for (const [key, input] of Object.entries(fields)) {
         if (input.value !== '') providerDraft[key] = input.value;
       }
-      const selectedProvider = providerSelect.value;
-      if (selectedProvider !== '' && providerDraft['providerId'] === undefined) {
-        providerDraft['providerId'] = selectedProvider;
-      }
-      // 根据表单填写自动推导凭证模式（填了新密钥或改了变量名时不再报 credential_mode_required）。
+      // 根据表单填写自动推导凭证模式：填了新密钥 → 直接写入 models.json（literal）；
+      // 未填密钥 → 省略，由服务端保留已有凭证（keep）或新建默认引用（reference）。
       const providerId = typeof providerDraft['providerId'] === 'string' ? providerDraft['providerId'] : '';
       const existingProvider = config.providers.find((item) => item.providerId === providerId);
       const decision = decideCredentialDraft({
-        explicitMode: modeSelect.value as '' | 'keep' | 'reference' | 'literal',
+        explicitMode: '',
         credentialValue: credentialValueInput.value,
-        credentialVar: credentialVarInput.value,
+        credentialVar: '',
         existing: existingProvider === undefined ? undefined : existingProvider.credential,
       });
       if (decision.credentialMode !== undefined) providerDraft['credentialMode'] = decision.credentialMode;
-      if (decision.confirmCredentialVarChange === true) providerDraft['confirmCredentialVarChange'] = true;
       if (decision.credentialMode === 'literal') {
         // literal 模式密钥直接写入 models.json，不接受 credentialVar。
         delete providerDraft['credentialVar'];
         delete providerDraft['confirmCredentialVarChange'];
+      }
+      // 模型显示名去掉模型组前缀（例如 group/md-default → md-default）。
+      if (typeof providerDraft['modelName'] === 'string' && providerDraft['modelName'] !== '') {
+        providerDraft['modelName'] = stripModelGroup(providerDraft['modelName'] as string);
       }
       if (existingProvider !== undefined && editingModelId !== undefined) {
         // 修改已有模型：指定覆盖目标，服务端原地覆盖该模型对象的 id/name 等字段，不新增模型对象。
@@ -1796,8 +1767,7 @@ function openConfig(): void {
           {
             baseUrl,
             api,
-            ...(providerSelect.value === '' ? {} : { providerId: providerSelect.value }),
-            ...(credentialVarInput.value.trim() === '' ? {} : { credentialVar: credentialVarInput.value.trim() }),
+            ...(providerInput.value.trim() === '' ? {} : { providerId: providerInput.value.trim() }),
             ...(credentialValueInput.value === '' ? {} : { credentialValue: credentialValueInput.value }),
           },
         );
@@ -1805,10 +1775,11 @@ function openConfig(): void {
           if (hasExisting) {
             // 已存在模型：上游列表全部放进下拉框供选择；已有模型回填参数，上游新模型可选中后
             // 填写参数并保存（修改该 provider 的模型配置）。
-            const provider = config.providers.find((item) => item.providerId === providerSelect.value);
+            const activeProviderId = providerInput.value.trim();
+            const provider = config.providers.find((item) => item.providerId === activeProviderId);
             const existingIds = provider === undefined ? [] : provider.models.map((model) => model.id);
             replaceModelOptionsForExisting(
-              providerSelect.value,
+              activeProviderId,
               existingIds,
               result.models,
               modelIdInput.value.trim(),
@@ -1867,9 +1838,7 @@ function openConfig(): void {
     );
 
     if (hasExisting) {
-      const firstId = config.providers[0]!.providerId;
-      providerSelect.value = firstId;
-      fillFromProvider(firstId);
+      fillFromProvider(config.providers[0]!.providerId);
     } else {
       fillFromProvider('');
     }
