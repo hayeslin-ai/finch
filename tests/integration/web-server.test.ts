@@ -5,10 +5,15 @@
  * 工具宿主执行/对话框/预算谓词/关闭语义。全程不启动真实模型、不访问外网。
  */
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 import { startWebHost, type WebHost } from '../../src/app/web-host.js';
 import { resolveAppPaths, type AppPaths } from '../../src/config/paths.js';
@@ -687,6 +692,34 @@ test('GET /api/sessions/:id/files 返回工作区内有界的 @ 文件候选', a
     assert.equal((await client.get('/api/sessions/not-exists/files')).status, 404);
   } finally {
     await host.shutdown('test');
+    await fixture.cleanup();
+  }
+});
+
+
+test('shutdown 完成后进程不因悬挂的 deadline 定时器而滞留（子进程须在数秒内自然退出）', async () => {
+  const fixture = await createFixture();
+  try {
+    const distRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../..');
+    const webHostUrl = pathToFileURL(path.join(distRoot, 'src/app/web-host.js')).href;
+    const pathsUrl = pathToFileURL(path.join(distRoot, 'src/config/paths.js')).href;
+    const script = [
+      `import { startWebHost } from ${JSON.stringify(webHostUrl)};`,
+      `import { resolveAppPaths } from ${JSON.stringify(pathsUrl)};`,
+      'const paths = resolveAppPaths();',
+      `const host = await startWebHost({ paths, port: 0, bootCwd: ${JSON.stringify(fixture.repo)}, log: () => {} });`,
+      'await host.shutdown("test");',
+      'console.log("shutdown-done");',
+      'process.exitCode = 0;',
+    ].join('\n');
+    const started = Date.now();
+    const { stdout } = await execFileAsync(process.execPath, ['--input-type=module', '-e', script], {
+      timeout: 4_000,
+      env: { ...process.env, HOME: fixture.home },
+    });
+    assert.match(stdout, /shutdown-done/);
+    assert.ok(Date.now() - started < 3_500, `子进程应在关闭后立即退出，实际耗时 ${String(Date.now() - started)}ms`);
+  } finally {
     await fixture.cleanup();
   }
 });

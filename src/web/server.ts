@@ -562,7 +562,17 @@ export async function createWebServer(options: WebServerOptions): Promise<WebSer
       if (activeRequests > 0) {
         server.closeAllConnections();
       }
-      await Promise.race([closed, new Promise<void>((resolve) => setTimeout(resolve, Math.max(0, deadlineAt - Date.now())))]);
+      // 等待 server.close 回调，但不超过剩余 deadline。
+      // WHY 不用 Promise.race + 裸 setTimeout：按时完成的路径上该定时器仍挂着，
+      // 会以完整剩余期限（最长 15 秒）阻止进程事件循环退出，使 finch web stop 变慢。
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, Math.max(0, deadlineAt - Date.now()));
+        timer.unref();
+        void closed.then(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
       void remaining;
     },
   };
