@@ -19,6 +19,7 @@
 | 故障经验 | 把确认过的根因保存为可检索经验，下次同类故障先查历史 |
 | 会话恢复 | 恢复上一次诊断上下文，继续追问 |
 | 操作审计 | 会话内随时查看做过哪些读取、目标是什么 |
+| 本地 Web 界面 | `finch web` 提供本地单用户 Web UI（工作区/多会话、流式输出、配置抽屉、daemon 生命周期） |
 
 **不做**：修改代码或补丁落盘、提交 / 建 PR / 部署、重启服务、改配置或权限、
 查数据库 / 缓存 / 监控 / 进程、跨服务或跨机器串联、拉取仓库或运行构建。
@@ -119,9 +120,9 @@ finch init
 }
 ```
 
-- `apiKey` 写 `$MODEL_API_KEY` 时，值从 `.env` 中同名变量读取（推荐，避免明文散落）。
+- `apiKey` 可以直接写字面量（Web 配置保存密钥时即写入 `models.json`），也可写 `$MODEL_API_KEY` 从 `.env` 同名变量读取。
 - `models.json` 中只保留**一个**模型定义（当前版本按单模型启动；配置多个会拒绝启动）。
-- `apiKey` 也可以直接写字面量；运行 `finch provider` 会按向导写入 `models.json`，不修改 `.env`。
+- 运行 `finch provider` 会按向导写入 `models.json`，不修改 `.env`；也可在 `finch web` 的配置抽屉中编辑、获取模型并测试。
 
 ### 3. 配置远程查询（可选）
 
@@ -170,21 +171,58 @@ finch
 
 ### 本地 Web 界面
 
-`finch web` 在同一套只读工具、脱敏、预算、远程计划确认与知识库之上提供本地单用户界面：
+`finch web` 在同一套只读工具、脱敏、预算、远程计划确认与知识库之上提供本地单用户界面。
+仅支持 macOS，只绑定 `127.0.0.1`，不提供远程访问、多用户或集中账号。
 
-- 仅绑定 `127.0.0.1`；启动生成一次性入口 `http://127.0.0.1:<port>/#token=<token>`，
-  token 只在入口 fragment 中传递，API 与 SSE 一律要求显式 `Authorization: Bearer`，不使用 Cookie。
-- `finch web start` 派生后台 daemon（日志在 `~/.local/state/finch/web/daemon.log`，0600）；
-  `finch web status` 只显示 pid/port/cwd/startedAt/version/status，不输出 token；
-  `finch web open` 重新打开入口；`finch web stop` 先 SIGTERM 并在 20 秒后核实强制结束。
-- 工作区按 realpath 哈希隔离，会话与 CLI 历史分开存放在 `~/.local/state/finch/web/`；
-  查看转录不激活运行时，发送消息才启动受控 SDK worker。
-- 设置页可修改模型 provider、堡垒机与限额配置（与 CLI 共用同一 `config.lock` 与两文件事务）；
-  更新已有 provider 且未提交凭证变更时保留原凭证（keep），新建默认 `$变量引用`，
-  字面量模式必须显式输入新值。
-- 历史恢复只播种已脱敏对话与工具摘要（不恢复证据库、附件与远程授权）；
-  旧模型失效且会话未激活时可在界面显式重新选择模型，其余切模型仍需新建会话。
+**启动与 daemon**
 
+- 前台：`finch web [--port 8317] [--no-open]`；stdout 是 TTY 且未禁用时自动打开浏览器，否则打印入口 URL。
+- 后台：`finch web start [--port N] [--no-open] [--idle-timeout <分钟>]`
+  （默认 30 分钟无活动自动退出，`0` 关闭；日志在 `~/.local/state/finch/web/daemon.log`，0600）。
+- `finch web status` 只显示 pid/port/cwd/startedAt/version/status，不输出 token 或完整 URL；
+  `finch web open` 核实存活后重新打开入口；`finch web stop` 先 SIGTERM，20 秒后核实身份再强制结束。
+- 入口为 `http://127.0.0.1:<port>/#token=<token>`：token 每次启动轮换，只在 fragment 中传递并从地址栏移除，
+  按 origin 存入 sessionStorage（不用 Cookie/localStorage）；API 与 SSE 一律要求显式 `Authorization: Bearer`。
+
+**工作区与会话**
+
+- 左侧按工作区分组列出会话；工作区按 realpath 哈希隔离，会话与 CLI 历史分开存放在 `~/.local/state/finch/web/`。
+- 「添加工作区」支持直接输入路径（绝对路径或 `~/…`）或浏览目录；Git 目录归一到仓库根，
+  工作区不能与应用配置/状态/数据目录重叠。
+- 查看转录不激活运行时；发送消息才启动受控 SDK worker。活跃 runtime ≤ 4、全局并发轮次 ≤ 2；
+  空闲 30 分钟自动卸载。关闭标签页/刷新不影响进行中的轮次。
+- 历史恢复只播种已脱敏对话与工具摘要（不恢复证据库、附件与远程授权）。
+- 原模型失效时头部显示「模型不可用」与「重新选择模型」按钮：可显式选择一个候选模型重绑**同一会话**
+  （保留历史记录与已用预算）；发送消息遇到模型失效会自动弹出该选择框，确认后自动重发。
+  原模型仍有效时切换模型必须新建会话。
+
+**对话与输入**
+
+- 输入 `/` 自动列出候选命令并支持键盘补全：`/remote`、`/remote-close`、`/audit`、`/knowledge` 在 Web 可用；
+  其余内置命令（如 `/new`、`/model`）灰显提示在 CLI 中使用（服务端同样拒绝）。
+- 输入 `@` 自动列出当前工作区的本地文件候选（有界枚举，跳过依赖/构建/VCS/隐藏/敏感/二进制文件与符号链接），
+  选中后回填 `@相对路径`。`@` 在代码围栏内不触发。
+- `!` / `!!` 本地 Shell 命令被禁止：只写入提示，不启动模型轮次、不消耗预算。
+- 流式输出仅展示经安全出口证明不含敏感前缀的文本；终态再渲染安全 Markdown（转义原始 HTML，链接仅 http/https）。
+- 头部状态栏显示模型、查询计数、预算消耗、远程可用性（远程配置不完整时显示「远程 不可用」并说明缺少项）、
+  运行状态与截断标记；后台服务停止后输入框与发送按钮自动禁用并提示重新启动。
+- 提示信息显示在输入区下方（不自动消失，新提示覆盖旧提示）。
+- 远程查询确认框默认焦点为「取消」；`Esc` 只隐藏对话框不结束待确认（对话区可重开），
+  显式取消/超时/关闭服务才按拒绝结算。
+
+**配置抽屉**（与 CLI 共用同一 `config.lock` 与两文件事务，保存后空闲 runtime 自动关闭，下一次发消息使用新配置）
+
+- **模型**：展示本地 `models.json` 的 provider 与模型。`models.json` 为空时可新建；已有模型时只允许修改
+  （选择已有模型或上游模型后覆盖其 id/name，不新增模型对象）。API 协议为下拉
+  （`openai-responses` / `openai-completions` / `anthropic-messages`）；「获取模型」从上游 `/models`
+  拉取并填入下拉框，「测试」验证连通性；密钥直接写入 `models.json`（不再写入 `.env`）；
+  模型显示名保存时自动去掉模型组前缀；下方可查看脱敏后的 `models.json` 源码。
+- **远程**：八键配置（`JUMP_HOST`、`JUMP_PORT`、`JUMP_USER`、`JUMP_PASSWORD`、`MFA_SECRET`、
+  `APP_GROUP`、`APP_USER`、`LOG_DIR`）与远程可用性摘要。
+- **限额**：`DIAGNOSIS_TIMEOUT_MS`、`QUERY_TIMEOUT_MS`、`MAX_QUERY_COUNT` 等七项。
+- **旧知识**：旧 basename 作用域的关联/解除（一对一、人工确认、可撤销，保留原修订链）。
+
+### 三种日志入口
 ### 三种日志入口
 
 **1. 直接粘贴**——把日志或异常堆栈粘进对话，可以只挑关键片段。
@@ -247,7 +285,7 @@ finch
 | `~/.config/finch/.env` | 连接参数、凭证、上限设置（0600） |
 | `~/.config/finch/models.json` | 模型定义（0600） |
 | `~/.config/finch/login_agent.exp` | 自动生成的登录脚本 |
-| `~/.local/state/finch/` | 会话记录、升级检查缓存 |
+| `~/.local/state/finch/` | CLI 会话记录、Web 状态（`web/`）、升级检查缓存 |
 | `~/.local/share/finch/` | 故障知识库（按服务隔离） |
 
 目录要求 `0700`、文件要求 `0600`。权限过宽、属主不符或符号链接一律拒绝读取，
