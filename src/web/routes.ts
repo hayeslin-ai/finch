@@ -754,6 +754,10 @@ export class WebRoutes {
         build: () => built,
         requestId,
       });
+      if (result.changed) {
+        // 配置已变更：关闭空闲 runtime，下一次发送将使用新快照重新创建（模型/网关/密钥变更生效）。
+        await this.deps.runtimeManager.closeAllIdleRuntimes('config-changed');
+      }
       return {
         status: 200,
         body: {

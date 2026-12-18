@@ -306,3 +306,83 @@ test('GET /api/config/source 返回脱敏源码；POST /api/config/fetch-models 
     await f.cleanup();
   }
 });
+
+
+test('配置保存后关闭空闲 runtime：下一次打开使用新 ConfigSnapshot；失效模型重绑在 runtime 存在时仍被拒绝', async () => {
+  const f = await fixture();
+  const host = await startWebHost({ paths: f.paths, port: 0, bootCwd: f.repo, log: () => undefined, spawnWorker: () => new SilentWorker() });
+  try {
+    const base = `http://127.0.0.1:${String(host.port)}`;
+    const auth = { Authorization: `Bearer ${host.token}` };
+    const request = async (method: string, p: string, body: unknown): Promise<{ status: number; body: Record<string, unknown> }> => {
+      const response = await fetch(`${base}${p}`, {
+        method,
+        headers: { ...auth, 'Content-Type': 'application/json', 'X-Finch-Request': '1', 'Idempotency-Key': newKey() },
+        body: JSON.stringify(body),
+      });
+      return { status: response.status, body: (await response.json()) as Record<string, unknown> };
+    };
+    const boot = (await (await fetch(`${base}/api/bootstrap`, { headers: auth })).json()) as {
+      config: { revision: string };
+      workspaces: Array<{ id: string }>;
+    };
+    const workspaceId = boot.workspaces[0]!.id;
+    const created = (await request('POST', `/api/workspaces/${workspaceId}/sessions`, {})).body as { session: { sessionId: string } };
+    const sessionId = created.session.sessionId;
+    const opened = await request('POST', `/api/sessions/${sessionId}/open`, {});
+    assert.equal(opened.status, 200);
+    // 打开后有活跃（空闲）runtime。
+    let after = (await (await fetch(`${base}/api/bootstrap`, { headers: auth })).json()) as {
+      activeRuntimes: Array<{ sessionId: string; state: string }>;
+      config: { revision: string };
+    };
+    assert.equal(after.activeRuntimes.some((item) => item.sessionId === sessionId), true);
+
+    // 保存配置（修改限额）→ 空闲 runtime 被关闭，下一次打开以新快照重建。
+    const saved = await request('PUT', '/api/config/env', {
+      revision: after.config.revision,
+      values: { MAX_QUERY_COUNT: '9' },
+    });
+    assert.equal(saved.status, 200, JSON.stringify(saved.body));
+    after = (await (await fetch(`${base}/api/bootstrap`, { headers: auth })).json()) as typeof after;
+    assert.equal(after.activeRuntimes.some((item) => item.sessionId === sessionId), false, '配置变更后应关闭空闲 runtime');
+    const reopened = await request('POST', `/api/sessions/${sessionId}/open`, {});
+    assert.equal(reopened.status, 200);
+
+    // 让原模型失效：直接改写 models.json 为只含 m2。
+    await writeFile(
+      f.paths.modelsFile,
+      JSON.stringify({
+        providers: {
+          local: {
+            baseUrl: 'https://gw.example/v1',
+            api: 'openai-responses',
+            apiKey: 'sk-literal-existing-key',
+            models: [{ id: 'm2', name: 'm2', contextWindow: 128000, maxTokens: 8192 }],
+          },
+        },
+      }),
+      { mode: 0o600 },
+    );
+    // runtime 仍存在时：普通 open 返回 model_unavailable(allowRebind)，open{model} 返回 model_rebind_forbidden。
+    const unavailable = await request('POST', `/api/sessions/${sessionId}/open`, {});
+    assert.equal(unavailable.status, 409);
+    assert.equal((unavailable.body['error'] as { code: string }).code, 'model_unavailable');
+    const blocked = await request('POST', `/api/sessions/${sessionId}/open`, { model: 'local/m2' });
+    assert.equal(blocked.status, 409);
+    assert.equal((blocked.body['error'] as { code: string }).code, 'model_rebind_forbidden');
+    // 关闭 runtime 后重绑成功。
+    const boot2 = (await (await fetch(`${base}/api/bootstrap`, { headers: auth })).json()) as {
+      activeRuntimes: Array<{ sessionId: string; runtimeId: string }>;
+    };
+    const runtime = boot2.activeRuntimes.find((item) => item.sessionId === sessionId);
+    assert.ok(runtime !== undefined);
+    const closed = await request('POST', `/api/sessions/${sessionId}/close`, { runtimeId: runtime!.runtimeId });
+    assert.equal(closed.status, 200);
+    const rebound = await request('POST', `/api/sessions/${sessionId}/open`, { model: 'local/m2' });
+    assert.equal(rebound.status, 200, JSON.stringify(rebound.body));
+  } finally {
+    await host.shutdown('test');
+    await f.cleanup();
+  }
+});

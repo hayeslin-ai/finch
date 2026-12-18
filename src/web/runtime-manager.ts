@@ -439,6 +439,27 @@ export class RuntimeManager {
     }
   }
 
+  /**
+   * 关闭全部空闲 runtime（配置保存后调用）：下一次发消息将以新 ConfigSnapshot 重新创建，
+   * 使模型/网关/密钥等配置变更对已有会话生效；进行中的 turn/命令/对话框不会被中断。
+   */
+  async closeAllIdleRuntimes(reason = 'config-changed'): Promise<number> {
+    let count = 0;
+    for (const entry of [...this.runtimes.values()]) {
+      if (
+        entry.state === 'idle' &&
+        entry.activeTurn === undefined &&
+        !entry.commandBusy &&
+        entry.pendingDialogs.length === 0 &&
+        entry.queuedDialogs.length === 0
+      ) {
+        await this.closeRuntime(entry, reason);
+        count += 1;
+      }
+    }
+    return count;
+  }
+
   async unloadIdleRuntimes(now = Date.now()): Promise<number> {
     let count = 0;
     for (const entry of [...this.runtimes.values()]) {

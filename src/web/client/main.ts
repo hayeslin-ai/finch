@@ -144,6 +144,18 @@ const state = {
   inputBusy: false,
   /** 后端服务已停止/正在关闭：禁用输入框与发送按钮，提示重新启动。 */
   serverDown: false,
+  /** 失效模型恢复例外（D4）：仅当会话原模型已不存在时，允许显式选择候选模型重绑。 */
+  rebind: undefined as
+    | {
+        readonly sessionId: string;
+        readonly fromLabel: string;
+        readonly candidates: readonly string[];
+        selected: string;
+        pendingText?: string;
+        busy: boolean;
+        error: string | undefined;
+      }
+    | undefined,
   view: 'chat' as 'chat' | 'empty' | 'config' | 'knowledge' | 'workspace',
 };
 
@@ -764,7 +776,16 @@ function renderHeader(): void {
       el(
         'div',
         { className: 'head-meta' },
-        el('span', { className: 'chip', text: modelLabel }),
+        (() => {
+          if (meta.model === null) return el('span', { className: 'chip', text: modelLabel });
+          const available = isSelectedModelAvailable();
+          if (available) return el('span', { className: 'chip', text: modelLabel });
+          return el('span', {
+            className: 'chip warn',
+            text: `模型不可用：${modelLabel}`,
+            title: '该会话创建时的模型已不在 models.json 中；可重新选择模型继续本会话',
+          });
+        })(),
         el('span', { className: 'chip', text: `查询 ${String(budget.queriesUsed)}/${String(budget.maxQueries)}` }),
         el('span', { className: 'chip', text: `预算已用 ${String(consumedPct)}%` }),
         (() => {
@@ -800,10 +821,106 @@ function renderHeader(): void {
     el(
       'div',
       { className: 'head-actions' },
+      (() => {
+        if (meta.model === null || isSelectedModelAvailable()) return undefined;
+        return el('button', {
+          className: 'ghost-btn',
+          text: '重新选择模型',
+          title: '原模型已不可用：选择候选模型重绑本会话（保留历史与预算）',
+          onClick: () => openRebindDialog(meta.sessionId, modelLabel, candidateLabels(), undefined),
+        });
+      })(),
       el('button', { className: 'ghost-btn', text: '重命名', onClick: () => void renameCurrent() }),
       el('button', { className: 'ghost-btn danger', text: '删除', onClick: () => void deleteCurrent() }),
     ),
   );
+}
+
+/** 可用候选模型列表（provider/modelId）。 */
+function candidateLabels(): string[] {
+  return (state.bootstrap?.config.candidates ?? []).map((item) => `${item.provider}/${item.modelId}`);
+}
+
+/** 打开“失效模型重新选择”对话框（D4）。 */
+function openRebindDialog(
+  sessionId: string,
+  fromLabel: string,
+  candidates: readonly string[],
+  pendingText: string | undefined,
+): void {
+  if (candidates.length === 0) {
+    showWarning('models.json 中没有可用模型；请先在配置中新增模型');
+    renderHint();
+    return;
+  }
+  state.rebind = {
+    sessionId,
+    fromLabel,
+    candidates,
+    selected: candidates[0]!,
+    ...(pendingText === undefined ? {} : { pendingText }),
+    busy: false,
+    error: undefined,
+  };
+  renderDialogs();
+}
+
+/** 确认重绑：先关闭该会话现有 runtime（失效模型恢复要求无 runtime），再 open{model}。 */
+async function confirmRebind(): Promise<void> {
+  const rebind = state.rebind;
+  if (rebind === undefined || rebind.busy) return;
+  rebind.busy = true;
+  rebind.error = undefined;
+  renderDialogs();
+  try {
+    const runtime = state.bootstrap?.activeRuntimes.find((item) => item.sessionId === rebind.sessionId);
+    if (runtime !== undefined) {
+      await apiWrite('POST', `/api/sessions/${encodeURIComponent(rebind.sessionId)}/close`, {
+        runtimeId: runtime.runtimeId,
+      });
+    }
+    await apiWrite('POST', `/api/sessions/${encodeURIComponent(rebind.sessionId)}/open`, {
+      model: rebind.selected,
+    });
+    const pendingText = rebind.pendingText;
+    state.rebind = undefined;
+    if (state.hint === MODEL_UNAVAILABLE_HINT) state.hint = '';
+    await refreshBootstrap();
+    showWarning(`已切换会话模型为 ${rebind.selected}`);
+    if (pendingText !== undefined) {
+      setInputValue(pendingText);
+      await sendMessage();
+    }
+  } catch (error) {
+    const current = state.rebind;
+    if (current === undefined) return;
+    current.busy = false;
+    current.error = error instanceof ApiError && error.payload.code === 'model_rebind_forbidden'
+      ? '原模型仍有效：正常切换模型请新建会话'
+      : error instanceof Error
+        ? error.message
+        : '重新选择模型失败';
+    renderDialogs();
+  }
+}
+
+/** 取消重绑：保留 pending 文本回输入框，不改变会话模型。 */
+function cancelRebind(): void {
+  const rebind = state.rebind;
+  state.rebind = undefined;
+  if (rebind?.pendingText !== undefined) {
+    setInputValue(rebind.pendingText);
+  }
+  renderDialogs();
+}
+
+/** 设置输入框文本内容。 */
+function setInputValue(text: string): void {
+  if (composerEls === undefined) return;
+  composerEls.textarea.value = text;
+  composerEls.menuOpen = false;
+  renderCommandMenu();
+  composerEls.textarea.focus();
 }
 
 function renderThread(): void {
@@ -1290,9 +1407,61 @@ function renderDialogs(): void {
     );
   }
   if (reopen.childElementCount > 0) container.append(reopen);
+  renderRebindModal(container);
   // 默认焦点“取消”按钮。
   const focusTarget = container.querySelector<HTMLElement>('[data-focus="true"]');
   focusTarget?.focus();
+}
+
+/** 渲染失效模型重新选择对话框（模态，位于 dialog-layer 最上层）。 */
+function renderRebindModal(container: HTMLElement): void {
+  const rebind = state.rebind;
+  if (rebind === undefined) return;
+  const modal = el('div', { className: 'modal-backdrop' });
+  const card = el('div', { className: 'modal-card', role: 'dialog', 'aria-modal': 'true' });
+  card.append(el('div', { className: 'modal-title', text: '原模型已不可用 — 重新选择模型' }));
+  card.append(
+    el(
+      'pre',
+      { className: 'modal-message' },
+      `该会话创建时使用的模型 ${rebind.fromLabel} 已不在 models.json 中。\n` +
+        '可选择一个候选模型重新绑定本会话（保留历史记录与已用预算）；'
+      +
+        '此操作仅在原模型失效时可用，正常切换模型请新建会话。',
+    ),
+  );
+  const select = el('select', { className: 'modal-input', 'aria-label': '选择模型' }) as HTMLSelectElement;
+  for (const candidate of rebind.candidates) {
+    select.append(el('option', { value: candidate, text: candidate }));
+  }
+  select.value = rebind.selected;
+  select.addEventListener('change', () => {
+    rebind.selected = select.value;
+  });
+  if (rebind.candidates.length === 1) select.disabled = true;
+  card.append(select);
+  if (rebind.error !== undefined) {
+    card.append(el('div', { className: 'banner warning', text: rebind.error }));
+  }
+  const actions = el('div', { className: 'modal-actions' });
+  actions.append(
+    el('button', {
+      className: 'btn primary',
+      text: rebind.busy ? '处理中…' : '确认切换模型',
+      disabled: rebind.busy,
+      onClick: () => void confirmRebind(),
+    }),
+    el('button', {
+      className: 'btn',
+      text: '取消',
+      disabled: rebind.busy,
+      'data-focus': 'true',
+      onClick: () => cancelRebind(),
+    }),
+  );
+  card.append(actions);
+  modal.append(card);
+  container.append(modal);
 }
 
 async function respondDialog(dialogId: string, payload: Record<string, unknown>): Promise<void> {
@@ -1391,6 +1560,22 @@ async function sendMessage(): Promise<void> {
   try {
     await apiWrite('POST', `/api/sessions/${encodeURIComponent(sessionId)}/message`, { text });
   } catch (error) {
+    if (
+      error instanceof ApiError &&
+      error.payload.code === 'model_unavailable' &&
+      error.payload.details?.['allowRebind'] === true
+    ) {
+      // 原模型失效（D4 唯一恢复例外）：弹窗让用户显式选择候选模型，选择后自动重发本条消息。
+      const meta = currentSessionMeta();
+      const fromLabel = meta?.model == null ? '未记录' : `${meta.model.provider}/${meta.model.modelId}`;
+      const detailsCandidates = error.payload.details['candidates'];
+      const candidates = Array.isArray(detailsCandidates)
+        ? detailsCandidates.filter((item): item is string => typeof item === 'string')
+        : candidateLabels();
+      openRebindDialog(sessionId, fromLabel, candidates, text);
+      renderHint();
+      return;
+    }
     showWarning(error instanceof Error ? error.message : '发送失败');
     renderHint();
   }
